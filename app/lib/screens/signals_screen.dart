@@ -1,0 +1,241 @@
+import 'package:flutter/material.dart';
+
+import '../models/signal_item.dart';
+import '../state/app_controller.dart';
+import '../widgets/signal_card.dart';
+import '../widgets/state_views.dart';
+
+class SignalsScreen extends StatelessWidget {
+  const SignalsScreen({
+    super.key,
+    required this.controller,
+    required this.onOpenSettings,
+  });
+
+  final AppController controller;
+  final VoidCallback onOpenSettings;
+
+  Future<void> _confirmApprove(BuildContext context, SignalItem signal) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text('Aprovar ${signal.action} ${signal.symbol}?'),
+        content: const Text(
+          'O backend vai revalidar TTL, price drift, kill switch e regras de risco antes de executar no broker.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Cancelar'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: const Color(0xFF16A34A),
+              foregroundColor: Colors.white,
+            ),
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('Confirmar'),
+          ),
+        ],
+      ),
+    );
+
+    if (confirmed != true || !context.mounted) {
+      return;
+    }
+
+    final feedback = await controller.approveSignal(signal.id);
+    if (!context.mounted) {
+      return;
+    }
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(feedback.message),
+        backgroundColor: feedback.success ? null : const Color(0xFFDC2626),
+      ),
+    );
+  }
+
+  Future<void> _confirmReject(BuildContext context, SignalItem signal) async {
+    final reasonController = TextEditingController();
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text('Rejeitar ${signal.action} ${signal.symbol}?'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Text('O sinal será marcado como REJECTED_BY_USER.'),
+            const SizedBox(height: 12),
+            TextField(
+              controller: reasonController,
+              decoration: const InputDecoration(
+                labelText: 'Motivo (opcional)',
+                border: OutlineInputBorder(),
+                isDense: true,
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Cancelar'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: const Color(0xFFDC2626),
+              foregroundColor: Colors.white,
+            ),
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('Rejeitar'),
+          ),
+        ],
+      ),
+    );
+
+    final reason = reasonController.text.trim();
+    reasonController.dispose();
+
+    if (confirmed != true || !context.mounted) {
+      return;
+    }
+
+    final feedback = await controller.rejectSignal(
+      signal.id,
+      reason: reason.isEmpty ? null : reason,
+    );
+    if (!context.mounted) {
+      return;
+    }
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(feedback.message),
+        backgroundColor: feedback.success ? null : const Color(0xFFDC2626),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: controller,
+      builder: (context, _) {
+        if (!controller.isConfigured) {
+          return ListView(
+            padding: const EdgeInsets.all(16),
+            children: [
+              EmptyStateView(
+                icon: Icons.vpn_key_outlined,
+                title: 'API Token não configurado',
+                subtitle: 'Configura o API Bearer Token nas Definições.',
+              ),
+              const SizedBox(height: 12),
+              FilledButton.icon(
+                onPressed: onOpenSettings,
+                icon: const Icon(Icons.settings),
+                label: const Text('Abrir Definições'),
+              ),
+            ],
+          );
+        }
+
+        final theme = Theme.of(context);
+        final pending = controller.pendingSignals;
+        final history = controller.historySignals;
+
+        return RefreshIndicator(
+          onRefresh: controller.refreshSignals,
+          child: ListView(
+            padding: const EdgeInsets.all(16),
+            children: [
+              if (controller.errorMessage != null) ...[
+                ErrorRetryView(
+                  message: controller.errorMessage!,
+                  onRetry: controller.refreshSignals,
+                  onOpenSettings: controller.isAuthError ? onOpenSettings : null,
+                ),
+                const SizedBox(height: 14),
+              ],
+
+              // Highlighted Copilot Pending Approval section
+              Row(
+                children: [
+                  const Icon(
+                    Icons.pending_actions,
+                    size: 18,
+                    color: Color(0xFFD97706),
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      'Pendentes de Aprovação (${pending.length})',
+                      style: theme.textTheme.titleSmall?.copyWith(
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              if (pending.isEmpty)
+                const EmptyStateView(
+                  icon: Icons.inbox_outlined,
+                  title: 'Sem sinais pendentes',
+                  subtitle:
+                      'Novas propostas geradas pelo agente em modo COPILOT aparecem aqui.',
+                )
+              else
+                ...pending.map(
+                  (signal) => Padding(
+                    padding: const EdgeInsets.only(bottom: 10),
+                    child: PendingSignalCard(
+                      signal: signal,
+                      isProcessing: controller.processingSignalId == signal.id,
+                      onApprove: () => _confirmApprove(context, signal),
+                      onReject: () => _confirmReject(context, signal),
+                    ),
+                  ),
+                ),
+
+              const SizedBox(height: 18),
+              Text(
+                'Histórico de Sinais',
+                style: theme.textTheme.titleSmall?.copyWith(
+                  fontWeight: FontWeight.w800,
+                ),
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: SignalHistoryFilter.values.map((filter) {
+                  final selected = controller.signalFilter == filter;
+                  return ChoiceChip(
+                    label: Text(filter.label, softWrap: false),
+                    selected: selected,
+                    onSelected: (_) => controller.setSignalFilter(filter),
+                  );
+                }).toList(),
+              ),
+              const SizedBox(height: 10),
+              if (history.isEmpty)
+                const EmptyStateView(
+                  icon: Icons.history,
+                  title: 'Sem histórico para este filtro',
+                  subtitle: 'Tenta outro filtro ou corre um ciclo de análise.',
+                )
+              else
+                ...history.map(
+                  (signal) => Padding(
+                    padding: const EdgeInsets.only(bottom: 10),
+                    child: HistorySignalCard(signal: signal),
+                  ),
+                ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+}

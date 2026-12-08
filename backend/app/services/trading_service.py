@@ -1,0 +1,502 @@
+"""Transactional signal lifecycle, Copilot approve/reject/expire, and PaperBroker orchestration."""
+
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal, ROUND_HALF_UP
+from typing import Dict, Optional, Tuple
+
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from app.config import Settings
+from app.db.models import BotConfigRow, OrderRow, SignalRow
+from app.db.session import ensure_bot_config
+from app.execution.base import BrokerExecutionError, ExecutionResult, OrderRequest
+from app.execution.paper_broker import PaperBroker
+from app.market_data import MarketDataProvider, TickerQuote
+from app.models import (
+    PortfolioState,
+    RiskConfig,
+    RiskDecision,
+    SignalStatus,
+    TradeSignal,
+)
+from app.risk_engine import RiskEngine
+
+_QUANT_8 = Decimal("0.00000001")
+
+
+def _q8(value: Decimal) -> Decimal:
+    return value.quantize(_QUANT_8, rounding=ROUND_HALF_UP)
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _ensure_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+class SignalNotFoundError(Exception):
+    """Raised when a requested signal_id does not exist."""
+
+
+class SignalStateConflictError(Exception):
+    """Raised when a signal cannot transition from its current status."""
+
+
+class SignalExpiredError(SignalStateConflictError):
+    """Raised when a PENDING_APPROVAL signal has passed its TTL."""
+
+
+class SignalPriceDriftError(SignalExpiredError):
+    """Raised when market price drifted beyond max_approval_price_drift_pct."""
+
+
+def expire_stale_signals(
+    session: Session, now: Optional[datetime] = None
+) -> int:
+    """Expire all PENDING_APPROVAL signals whose expires_at timestamp has passed."""
+    eval_now = _ensure_utc(now or _utcnow())
+    pending = list(
+        session.scalars(
+            select(SignalRow).where(
+                SignalRow.status == SignalStatus.PENDING_APPROVAL.value,
+                SignalRow.expires_at.is_not(None),
+            )
+        ).all()
+    )
+    expired_count = 0
+    for row in pending:
+        if row.expires_at is not None and eval_now > _ensure_utc(row.expires_at):
+            row.status = SignalStatus.EXPIRED.value
+            row.rejection_reason = "Signal TTL expired during monitor cycle."
+            row.decided_at = eval_now
+            expired_count += 1
+    if expired_count > 0:
+        session.flush()
+    return expired_count
+
+
+def bot_config_to_risk_config(row: BotConfigRow) -> RiskConfig:
+    """Convert persisted BotConfigRow into a deterministic RiskConfig."""
+    return RiskConfig(
+        pair_whitelist=frozenset(row.pair_whitelist),
+        max_position_size_pct=Decimal(row.max_position_size_pct),
+        max_position_size_quote=(
+            Decimal(row.max_position_size_quote)
+            if row.max_position_size_quote is not None
+            else None
+        ),
+        max_open_positions=row.max_open_positions,
+        require_stop_loss=bool(row.require_stop_loss),
+        min_stop_loss_pct=Decimal(row.min_stop_loss_pct),
+        max_stop_loss_pct=Decimal(row.max_stop_loss_pct),
+        min_risk_reward_ratio=Decimal(row.min_risk_reward_ratio),
+        max_daily_drawdown_pct=Decimal(row.max_daily_drawdown_pct),
+        symbol_cooldown_minutes=row.symbol_cooldown_minutes,
+        min_confidence=Decimal(row.min_confidence),
+        execution_mode=row.execution_mode,  # type: ignore[arg-type]
+        signal_ttl_minutes=row.signal_ttl_minutes,
+        kill_switch=bool(row.kill_switch),
+    )
+
+
+def build_portfolio_state(
+    session: Session,
+    broker: PaperBroker,
+    tickers: Optional[Dict[str, TickerQuote]] = None,
+) -> PortfolioState:
+    """Build RiskEngine PortfolioState from PaperBroker balances, positions, and orders."""
+    balance = broker.get_balances(tickers=tickers, session=session)
+    positions = broker.get_open_positions(tickers=tickers, session=session)
+
+    open_positions_quote: Dict[str, Decimal] = {}
+    for pos in positions:
+        open_positions_quote[pos.symbol] = (
+            open_positions_quote.get(pos.symbol, Decimal("0")) + pos.market_value_quote
+        )
+
+    last_orders = session.execute(
+        select(
+            OrderRow.symbol,
+            func.max(func.coalesce(OrderRow.filled_at, OrderRow.created_at)),
+        )
+        .where(OrderRow.status == "FILLED")
+        .group_by(OrderRow.symbol)
+    ).all()
+
+    last_order_timestamps: Dict[str, datetime] = {}
+    for symbol, ts in last_orders:
+        if ts is not None:
+            last_order_timestamps[symbol] = _ensure_utc(ts)
+
+    return PortfolioState(
+        total_equity_quote=balance.total_equity_quote,
+        available_quote_balance=balance.available_quote_balance,
+        daily_start_equity_quote=balance.daily_start_equity_quote,
+        open_positions_quote=open_positions_quote,
+        open_positions_count=len(open_positions_quote),
+        last_order_timestamps=last_order_timestamps,
+    )
+
+
+def _resolve_ticker(
+    symbol: str,
+    explicit_ticker: Optional[TickerQuote],
+    market_data: Optional[MarketDataProvider],
+    fallback_price: Optional[Decimal] = None,
+) -> Optional[TickerQuote]:
+    if explicit_ticker is not None:
+        if explicit_ticker.symbol != symbol:
+            raise ValueError(
+                f"Ticker symbol '{explicit_ticker.symbol}' does not match '{symbol}'."
+            )
+        return explicit_ticker
+    if market_data is not None and symbol in market_data.whitelist_symbols:
+        return market_data.fetch_ticker(symbol)
+    if fallback_price is not None and fallback_price > Decimal("0"):
+        return TickerQuote(
+            symbol=symbol,
+            bid=fallback_price,
+            ask=fallback_price,
+            last=fallback_price,
+        )
+    return None
+
+
+def _compute_sl_tp_prices(
+    signal: TradeSignal, reference_price: Optional[Decimal]
+) -> Tuple[Optional[Decimal], Optional[Decimal]]:
+    sl_price = signal.stop_loss_price
+    tp_price = signal.take_profit_price
+
+    if (
+        sl_price is None
+        and signal.stop_loss_pct is not None
+        and reference_price is not None
+        and reference_price > Decimal("0")
+    ):
+        sl_price = _q8(reference_price * (Decimal("1") - signal.stop_loss_pct))
+
+    if (
+        tp_price is None
+        and signal.take_profit_pct is not None
+        and reference_price is not None
+        and reference_price > Decimal("0")
+    ):
+        tp_price = _q8(reference_price * (Decimal("1") + signal.take_profit_pct))
+
+    return sl_price, tp_price
+
+
+def _execute_signal_order(
+    session: Session,
+    broker: PaperBroker,
+    signal_row: SignalRow,
+    approved_notional: Decimal,
+    ticker: TickerQuote,
+    now: datetime,
+) -> Tuple[SignalRow, Optional[ExecutionResult], Optional[str]]:
+    reference_price = ticker.ask if signal_row.action == "BUY" else ticker.bid
+    sl_price = signal_row.stop_loss_price
+    tp_price = signal_row.take_profit_price
+
+    if signal_row.action == "BUY":
+        if sl_price is None and signal_row.stop_loss_pct is not None:
+            sl_price = _q8(
+                reference_price * (Decimal("1") - Decimal(signal_row.stop_loss_pct))
+            )
+            signal_row.stop_loss_price = sl_price
+        if tp_price is None and signal_row.take_profit_pct is not None:
+            tp_price = _q8(
+                reference_price * (Decimal("1") + Decimal(signal_row.take_profit_pct))
+            )
+            signal_row.take_profit_price = tp_price
+
+    order_request = OrderRequest(
+        symbol=signal_row.symbol,
+        side=signal_row.action,  # type: ignore[arg-type]
+        order_type="MARKET",
+        notional_quote=(
+            approved_notional if approved_notional > Decimal("0") else None
+        ),
+        stop_loss_price=sl_price,
+        take_profit_price=tp_price,
+        signal_id=signal_row.id,
+        trigger_source="SIGNAL",
+    )
+
+    try:
+        execution_result = broker.submit_order(
+            order_request, ticker=ticker, session=session, now=now
+        )
+        signal_row.status = SignalStatus.EXECUTED.value
+        return signal_row, execution_result, None
+    except BrokerExecutionError as exc:
+        signal_row.status = SignalStatus.EXECUTION_FAILED.value
+        signal_row.rejection_reason = str(exc)
+        return signal_row, None, str(exc)
+
+
+def submit_paper_signal(
+    session: Session,
+    settings: Settings,
+    broker: PaperBroker,
+    signal: TradeSignal,
+    market_data: Optional[MarketDataProvider] = None,
+    ticker: Optional[TickerQuote] = None,
+    auto_execute: bool = False,
+    model_name: Optional[str] = None,
+    now: Optional[datetime] = None,
+) -> Tuple[SignalRow, RiskDecision, Optional[ExecutionResult], Optional[str]]:
+    """Persist a signal, run deterministic RiskEngine, and execute or queue for Copilot."""
+    eval_now = _ensure_utc(now or _utcnow())
+    bot_config = ensure_bot_config(session, settings)
+    risk_config = bot_config_to_risk_config(bot_config)
+
+    resolved_ticker: Optional[TickerQuote] = None
+    if ticker is not None:
+        resolved_ticker = _resolve_ticker(signal.symbol, ticker, None)
+    elif signal.symbol in risk_config.pair_whitelist and market_data is not None:
+        resolved_ticker = _resolve_ticker(signal.symbol, None, market_data)
+
+    reference_price = signal.entry_price
+    if reference_price is None and resolved_ticker is not None:
+        reference_price = (
+            resolved_ticker.ask if signal.action == "BUY" else resolved_ticker.bid
+        )
+
+    sl_price, tp_price = _compute_sl_tp_prices(signal, reference_price)
+
+    signal_row = SignalRow(
+        symbol=signal.symbol,
+        action=signal.action,
+        timeframe=signal.timeframe,
+        market_type=signal.market_type,
+        trading_mode="PAPER",
+        confidence=signal.confidence,
+        entry_price=reference_price,
+        reference_price=reference_price,
+        stop_loss_price=sl_price,
+        take_profit_price=tp_price,
+        stop_loss_pct=signal.stop_loss_pct,
+        take_profit_pct=signal.take_profit_pct,
+        requested_size_pct=signal.position_size_pct,
+        requested_notional_quote=signal.position_size_quote,
+        rationale=signal.rationale,
+        raw_ai_payload=signal.model_dump(mode="json"),
+        model_name=model_name,
+        status=SignalStatus.PENDING_RISK.value,
+        risk_status="PENDING",
+    )
+    session.add(signal_row)
+    session.flush()
+
+    tickers_map = {resolved_ticker.symbol: resolved_ticker} if resolved_ticker else {}
+    portfolio = build_portfolio_state(session, broker, tickers=tickers_map)
+    decision = RiskEngine(risk_config).evaluate(signal, portfolio, now=eval_now)
+
+    if decision.should_trigger_kill_switch and not bot_config.kill_switch:
+        bot_config.kill_switch = True
+        bot_config.kill_switch_reason = (
+            f"Automatic kill switch: daily drawdown {decision.daily_drawdown_pct:.4f} "
+            f">= limit {bot_config.max_daily_drawdown_pct:.4f}."
+        )
+        bot_config.kill_switch_triggered_at = eval_now
+        bot_config.updated_by = "risk_engine"
+
+    signal_row.evaluated_at = eval_now
+    signal_row.risk_evaluation = decision.model_dump(mode="json")
+
+    if not decision.approved:
+        signal_row.status = SignalStatus.BLOCKED_BY_RISK.value
+        signal_row.risk_status = "REJECTED"
+        signal_row.risk_rejection_reasons = [c.value for c in decision.rejection_codes]
+        signal_row.rejection_reason = "; ".join(decision.rejection_reasons)
+        session.flush()
+        return signal_row, decision, None, None
+
+    signal_row.risk_status = "APPROVED"
+    signal_row.risk_rejection_reasons = []
+
+    if signal.action == "HOLD":
+        signal_row.status = SignalStatus.APPROVED.value
+        signal_row.decided_at = eval_now
+        session.flush()
+        return signal_row, decision, None, None
+
+    if bot_config.execution_mode == "COPILOT" and not auto_execute:
+        signal_row.status = SignalStatus.PENDING_APPROVAL.value
+        signal_row.expires_at = eval_now + timedelta(
+            minutes=bot_config.signal_ttl_minutes
+        )
+        session.flush()
+        return signal_row, decision, None, None
+
+    signal_row.status = SignalStatus.APPROVED.value
+    signal_row.decided_at = eval_now
+
+    exec_ticker = resolved_ticker or _resolve_ticker(
+        signal.symbol,
+        None,
+        market_data,
+        fallback_price=reference_price,
+    )
+    if exec_ticker is None:
+        signal_row.status = SignalStatus.EXECUTION_FAILED.value
+        signal_row.rejection_reason = (
+            f"No market ticker available to execute '{signal.symbol}'."
+        )
+        session.flush()
+        return signal_row, decision, None, signal_row.rejection_reason
+
+    updated_row, execution_result, exec_error = _execute_signal_order(
+        session=session,
+        broker=broker,
+        signal_row=signal_row,
+        approved_notional=decision.approved_notional_quote,
+        ticker=exec_ticker,
+        now=eval_now,
+    )
+    session.flush()
+    return updated_row, decision, execution_result, exec_error
+
+
+def approve_signal(
+    session: Session,
+    settings: Settings,
+    broker: PaperBroker,
+    signal_id: str,
+    market_data: Optional[MarketDataProvider] = None,
+    ticker: Optional[TickerQuote] = None,
+    now: Optional[datetime] = None,
+) -> Tuple[SignalRow, Optional[ExecutionResult], Optional[str]]:
+    """Approve a PENDING_APPROVAL signal (checking TTL and re-running RiskEngine)."""
+    eval_now = _ensure_utc(now or _utcnow())
+    signal_row = session.get(SignalRow, signal_id)
+    if signal_row is None:
+        raise SignalNotFoundError(f"Signal '{signal_id}' not found.")
+
+    if signal_row.status != SignalStatus.PENDING_APPROVAL.value:
+        raise SignalStateConflictError(
+            f"Signal '{signal_id}' cannot be approved from status '{signal_row.status}'."
+        )
+
+    if signal_row.expires_at is not None and eval_now > _ensure_utc(
+        signal_row.expires_at
+    ):
+        signal_row.status = SignalStatus.EXPIRED.value
+        signal_row.rejection_reason = "Signal expired before user approval."
+        signal_row.decided_at = eval_now
+        session.commit()
+        raise SignalExpiredError(
+            f"Signal '{signal_id}' expired at {signal_row.expires_at}."
+        )
+
+    bot_config = ensure_bot_config(session, settings)
+    risk_config = bot_config_to_risk_config(bot_config)
+
+    exec_ticker = _resolve_ticker(
+        signal_row.symbol,
+        ticker,
+        market_data,
+        fallback_price=signal_row.reference_price or signal_row.entry_price,
+    )
+    if exec_ticker is not None:
+        ref_price_raw = signal_row.reference_price or signal_row.entry_price
+        if ref_price_raw is not None:
+            ref_price = Decimal(ref_price_raw)
+            current_price = (
+                exec_ticker.ask if signal_row.action == "BUY" else exec_ticker.bid
+            )
+            if ref_price > Decimal("0"):
+                drift_pct = abs(current_price - ref_price) / ref_price
+                if drift_pct > settings.max_approval_price_drift_pct:
+                    signal_row.status = SignalStatus.EXPIRED.value
+                    signal_row.rejection_reason = (
+                        f"Price drift {drift_pct:.4f} exceeded max_approval_price_drift_pct "
+                        f"{settings.max_approval_price_drift_pct:.4f} "
+                        f"(reference={ref_price}, current={current_price})."
+                    )
+                    signal_row.decided_at = eval_now
+                    session.commit()
+                    raise SignalPriceDriftError(signal_row.rejection_reason)
+
+    tickers_map = {exec_ticker.symbol: exec_ticker} if exec_ticker else {}
+    portfolio = build_portfolio_state(session, broker, tickers=tickers_map)
+
+    trade_signal = TradeSignal.model_validate(signal_row.raw_ai_payload)
+    decision = RiskEngine(risk_config).evaluate(trade_signal, portfolio, now=eval_now)
+    signal_row.evaluated_at = eval_now
+    signal_row.risk_evaluation = decision.model_dump(mode="json")
+
+    if not decision.approved:
+        signal_row.status = SignalStatus.BLOCKED_BY_RISK.value
+        signal_row.risk_status = "REJECTED"
+        signal_row.risk_rejection_reasons = [c.value for c in decision.rejection_codes]
+        signal_row.rejection_reason = "; ".join(decision.rejection_reasons)
+        signal_row.decided_at = eval_now
+        session.commit()
+        raise SignalStateConflictError(
+            f"Signal '{signal_id}' blocked by risk on approval: {signal_row.rejection_reason}"
+        )
+
+    signal_row.status = SignalStatus.APPROVED.value
+    signal_row.decided_at = eval_now
+
+    if exec_ticker is None:
+        signal_row.status = SignalStatus.EXECUTION_FAILED.value
+        signal_row.rejection_reason = (
+            f"No market ticker available to execute '{signal_row.symbol}'."
+        )
+        session.flush()
+        return signal_row, None, signal_row.rejection_reason
+
+    updated_row, execution_result, exec_error = _execute_signal_order(
+        session=session,
+        broker=broker,
+        signal_row=signal_row,
+        approved_notional=decision.approved_notional_quote,
+        ticker=exec_ticker,
+        now=eval_now,
+    )
+    session.flush()
+    return updated_row, execution_result, exec_error
+
+
+def reject_signal(
+    session: Session,
+    signal_id: str,
+    reason: Optional[str] = None,
+    now: Optional[datetime] = None,
+) -> SignalRow:
+    """Reject a PENDING_APPROVAL signal manually in Copilot mode."""
+    eval_now = _ensure_utc(now or _utcnow())
+    signal_row = session.get(SignalRow, signal_id)
+    if signal_row is None:
+        raise SignalNotFoundError(f"Signal '{signal_id}' not found.")
+
+    if signal_row.status != SignalStatus.PENDING_APPROVAL.value:
+        raise SignalStateConflictError(
+            f"Signal '{signal_id}' cannot be rejected from status '{signal_row.status}'."
+        )
+
+    if signal_row.expires_at is not None and eval_now > _ensure_utc(
+        signal_row.expires_at
+    ):
+        signal_row.status = SignalStatus.EXPIRED.value
+        signal_row.rejection_reason = "Signal expired before user decision."
+        signal_row.decided_at = eval_now
+        session.commit()
+        raise SignalExpiredError(
+            f"Signal '{signal_id}' expired at {signal_row.expires_at}."
+        )
+
+    signal_row.status = SignalStatus.REJECTED_BY_USER.value
+    signal_row.rejection_reason = reason or "Rejected manually by user."
+    signal_row.decided_at = eval_now
+    session.flush()
+    return signal_row

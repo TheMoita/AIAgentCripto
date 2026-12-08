@@ -1,0 +1,214 @@
+"""Application configuration enforcing mandatory PAPER/TESTNET startup and Spot-only mode."""
+
+import os
+from decimal import Decimal
+from typing import FrozenSet, Literal, Mapping, Optional
+
+from dotenv import load_dotenv
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from app.models import RiskConfig
+
+
+def _parse_bool(raw: Optional[str], default: bool) -> bool:
+    if raw is None or raw.strip() == "":
+        return default
+    lowered = raw.strip().lower()
+    if lowered in ("1", "true", "yes", "on"):
+        return True
+    if lowered in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"Invalid boolean value '{raw}'.")
+
+
+def _parse_whitelist(raw: Optional[str]) -> FrozenSet[str]:
+    if raw is None or raw.strip() == "":
+        return frozenset({"BTC/USDT", "ETH/USDT", "SOL/USDT"})
+    items = [item.strip().upper() for item in raw.split(",") if item.strip()]
+    if not items:
+        raise ValueError("PAIR_WHITELIST must contain at least one trading pair.")
+    return frozenset(items)
+
+
+class Settings(BaseModel):
+    """Runtime settings with strict startup guards for trading mode and market type."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    trading_mode: Literal["PAPER", "TESTNET"] = "PAPER"
+    market_type: Literal["SPOT"] = "SPOT"
+    exchange_id: str = Field(default="binance", min_length=1)
+
+    pair_whitelist: FrozenSet[str] = Field(
+        default_factory=lambda: frozenset({"BTC/USDT", "ETH/USDT", "SOL/USDT"})
+    )
+    max_position_size_pct: Decimal = Field(default=Decimal("0.10"))
+    max_position_size_quote: Optional[Decimal] = Field(default=None)
+    max_open_positions: int = Field(default=3, ge=1)
+    min_stop_loss_pct: Decimal = Field(default=Decimal("0.01"))
+    max_stop_loss_pct: Decimal = Field(default=Decimal("0.08"))
+    min_risk_reward_ratio: Decimal = Field(default=Decimal("1.5"))
+    max_daily_drawdown_pct: Decimal = Field(default=Decimal("0.03"))
+    symbol_cooldown_minutes: int = Field(default=240, ge=0)
+    min_confidence: Decimal = Field(default=Decimal("0.65"))
+    execution_mode: Literal["COPILOT", "AUTONOMOUS"] = "COPILOT"
+    signal_ttl_minutes: int = Field(default=30, ge=1)
+    kill_switch: bool = False
+
+    paper_initial_balance_usdt: Decimal = Field(
+        default=Decimal("1000.00000000"), gt=Decimal("0")
+    )
+    paper_fee_rate: Decimal = Field(default=Decimal("0.001"), ge=Decimal("0"))
+    paper_slippage_rate: Decimal = Field(default=Decimal("0.0005"), ge=Decimal("0"))
+    max_approval_price_drift_pct: Decimal = Field(
+        default=Decimal("0.02"), gt=Decimal("0"), lt=Decimal("1")
+    )
+
+    llm_provider: Literal["mock", "gemini", "openai_compatible"] = "mock"
+    llm_model: str = Field(default="mock-deterministic-v1", min_length=1)
+    llm_api_key: Optional[str] = Field(default=None)
+    llm_base_url: Optional[str] = Field(default=None)
+    llm_timeout_seconds: float = Field(default=15.0, gt=0.0, le=120.0)
+    analysis_timeframe: str = Field(default="4h", min_length=1)
+
+    scheduler_enabled: bool = False
+    monitor_interval_seconds: int = Field(default=60, ge=5)
+    analysis_interval_seconds: int = Field(default=14400, ge=60)
+
+    database_url: str = Field(
+        default="sqlite:///./data/ai_agent_cripto.db", min_length=1
+    )
+    api_auth_token: Optional[str] = Field(default=None)
+
+    @field_validator("trading_mode", mode="before")
+    @classmethod
+    def enforce_paper_or_testnet(cls, value: str) -> str:
+        normalized = str(value).strip().upper()
+        if normalized == "LIVE":
+            raise ValueError(
+                "Startup blocked: TRADING_MODE=LIVE is forbidden. System must start in PAPER or TESTNET."
+            )
+        if normalized not in ("PAPER", "TESTNET"):
+            raise ValueError(
+                f"Invalid TRADING_MODE '{value}'. Allowed startup modes: PAPER, TESTNET."
+            )
+        return normalized
+
+    @field_validator("market_type", mode="before")
+    @classmethod
+    def enforce_spot_only(cls, value: str) -> str:
+        normalized = str(value).strip().upper()
+        if normalized != "SPOT":
+            raise ValueError(
+                f"Startup blocked: MARKET_TYPE={normalized} is forbidden. Only SPOT is allowed."
+            )
+        return normalized
+
+    @field_validator("execution_mode", mode="before")
+    @classmethod
+    def normalize_execution_mode(cls, value: str) -> str:
+        normalized = str(value).strip().upper()
+        if normalized not in ("COPILOT", "AUTONOMOUS"):
+            raise ValueError(
+                f"Invalid EXECUTION_MODE '{value}'. Allowed modes: COPILOT, AUTONOMOUS."
+            )
+        return normalized
+
+    @field_validator("llm_provider", mode="before")
+    @classmethod
+    def normalize_llm_provider(cls, value: str) -> str:
+        normalized = str(value).strip().lower()
+        if normalized not in ("mock", "gemini", "openai_compatible"):
+            raise ValueError(
+                f"Invalid LLM_PROVIDER '{value}'. Allowed: mock, gemini, openai_compatible."
+            )
+        return normalized
+
+    @field_validator("api_auth_token", "llm_api_key", "llm_base_url", mode="before")
+    @classmethod
+    def normalize_optional_secrets(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        stripped = str(value).strip()
+        return stripped if stripped else None
+
+    @field_validator("database_url")
+    @classmethod
+    def validate_database_url(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("DATABASE_URL must not be empty.")
+        return stripped
+
+    def to_risk_config(self) -> RiskConfig:
+        """Build a RiskConfig instance from validated application settings."""
+        return RiskConfig(
+            pair_whitelist=self.pair_whitelist,
+            max_position_size_pct=self.max_position_size_pct,
+            max_position_size_quote=self.max_position_size_quote,
+            max_open_positions=self.max_open_positions,
+            require_stop_loss=True,
+            min_stop_loss_pct=self.min_stop_loss_pct,
+            max_stop_loss_pct=self.max_stop_loss_pct,
+            min_risk_reward_ratio=self.min_risk_reward_ratio,
+            max_daily_drawdown_pct=self.max_daily_drawdown_pct,
+            symbol_cooldown_minutes=self.symbol_cooldown_minutes,
+            min_confidence=self.min_confidence,
+            execution_mode=self.execution_mode,
+            signal_ttl_minutes=self.signal_ttl_minutes,
+            kill_switch=self.kill_switch,
+        )
+
+
+def load_settings(env: Optional[Mapping[str, str]] = None) -> Settings:
+    """Load and validate Settings from provided mapping or OS environment."""
+    if env is None:
+        load_dotenv()
+        source: Mapping[str, str] = os.environ
+    else:
+        source = env
+
+    raw_max_quote = source.get("MAX_POSITION_SIZE_QUOTE", "").strip()
+    max_quote = Decimal(raw_max_quote) if raw_max_quote else None
+
+    return Settings(
+        trading_mode=source.get("TRADING_MODE", "PAPER"),
+        market_type=source.get("MARKET_TYPE", "SPOT"),
+        exchange_id=source.get("EXCHANGE_ID", "binance").strip().lower(),
+        pair_whitelist=_parse_whitelist(source.get("PAIR_WHITELIST")),
+        max_position_size_pct=Decimal(source.get("MAX_POSITION_SIZE_PCT", "0.10")),
+        max_position_size_quote=max_quote,
+        max_open_positions=int(source.get("MAX_OPEN_POSITIONS", "3")),
+        min_stop_loss_pct=Decimal(source.get("MIN_STOP_LOSS_PCT", "0.01")),
+        max_stop_loss_pct=Decimal(source.get("MAX_STOP_LOSS_PCT", "0.08")),
+        min_risk_reward_ratio=Decimal(source.get("MIN_RISK_REWARD_RATIO", "1.5")),
+        max_daily_drawdown_pct=Decimal(source.get("MAX_DAILY_DRAWDOWN_PCT", "0.03")),
+        symbol_cooldown_minutes=int(source.get("SYMBOL_COOLDOWN_MINUTES", "240")),
+        min_confidence=Decimal(source.get("MIN_CONFIDENCE", "0.65")),
+        execution_mode=source.get("EXECUTION_MODE", "COPILOT"),
+        signal_ttl_minutes=int(source.get("SIGNAL_TTL_MINUTES", "30")),
+        kill_switch=_parse_bool(source.get("KILL_SWITCH"), default=False),
+        paper_initial_balance_usdt=Decimal(
+            source.get("PAPER_INITIAL_BALANCE_USDT", "1000.00000000")
+        ),
+        paper_fee_rate=Decimal(source.get("PAPER_FEE_RATE", "0.001")),
+        paper_slippage_rate=Decimal(source.get("PAPER_SLIPPAGE_RATE", "0.0005")),
+        max_approval_price_drift_pct=Decimal(
+            source.get("MAX_APPROVAL_PRICE_DRIFT_PCT", "0.02")
+        ),
+        llm_provider=source.get("LLM_PROVIDER", "mock"),
+        llm_model=source.get("LLM_MODEL", "mock-deterministic-v1").strip(),
+        llm_api_key=source.get("LLM_API_KEY"),
+        llm_base_url=source.get("LLM_BASE_URL"),
+        llm_timeout_seconds=float(source.get("LLM_TIMEOUT_SECONDS", "15")),
+        analysis_timeframe=source.get("ANALYSIS_TIMEFRAME", "4h").strip(),
+        scheduler_enabled=_parse_bool(source.get("SCHEDULER_ENABLED"), default=False),
+        monitor_interval_seconds=int(source.get("MONITOR_INTERVAL_SECONDS", "60")),
+        analysis_interval_seconds=int(
+            source.get("ANALYSIS_INTERVAL_SECONDS", "14400")
+        ),
+        database_url=source.get(
+            "DATABASE_URL", "sqlite:///./data/ai_agent_cripto.db"
+        ),
+        api_auth_token=source.get("API_AUTH_TOKEN"),
+    )

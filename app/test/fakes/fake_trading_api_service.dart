@@ -1,0 +1,394 @@
+import 'package:ai_agent_cripto_app/models/models.dart';
+import 'package:ai_agent_cripto_app/services/trading_api_service.dart';
+
+class FakeTradingApiService implements TradingApiService {
+  FakeTradingApiService({
+    HealthStatus? initialHealth,
+    BotConfig? initialConfig,
+    PortfolioSummary? initialPortfolio,
+    List<SignalItem>? initialSignals,
+    List<OrderItem>? initialOrders,
+    List<AgentRunItem>? initialAgentRuns,
+  })  : health = initialHealth ?? defaultHealth(),
+        botConfig = initialConfig ?? defaultBotConfig(),
+        portfolio = initialPortfolio ?? defaultPortfolio(),
+        signals = initialSignals ?? defaultSignals(),
+        orders = initialOrders ?? defaultOrders(),
+        agentRuns = initialAgentRuns ?? defaultAgentRuns();
+
+  HealthStatus health;
+  BotConfig botConfig;
+  PortfolioSummary portfolio;
+  List<SignalItem> signals;
+  List<OrderItem> orders;
+  List<AgentRunItem> agentRuns;
+
+  Object? approveError;
+  Object? rejectError;
+  Object? killSwitchError;
+
+  final List<String> calls = [];
+  bool? lastKillSwitchValue;
+  String? lastApprovedSignalId;
+  String? lastRejectedSignalId;
+
+  static HealthStatus defaultHealth() => const HealthStatus(
+        status: 'ok',
+        tradingMode: 'PAPER',
+        marketType: 'SPOT',
+        exchangeId: 'binance',
+        executionMode: 'COPILOT',
+        killSwitch: false,
+        schedulerEnabled: false,
+        llmProvider: 'mock',
+        databaseDialect: 'sqlite',
+      );
+
+  static BotConfig defaultBotConfig({bool killSwitch = false}) => BotConfig(
+        tradingMode: 'PAPER',
+        marketType: 'SPOT',
+        exchangeId: 'binance',
+        killSwitch: killSwitch,
+        killSwitchReason: killSwitch ? 'Ativado manualmente' : null,
+        riskConfig: RiskConfigData(
+          pairWhitelist: const ['BTC/USDT', 'ETH/USDT', 'SOL/USDT'],
+          maxPositionSizePct: '0.10000000',
+          maxPositionSizeQuote: null,
+          maxOpenPositions: 3,
+          requireStopLoss: true,
+          minStopLossPct: '0.01000000',
+          maxStopLossPct: '0.08000000',
+          minRiskRewardRatio: '1.50000000',
+          maxDailyDrawdownPct: '0.03000000',
+          symbolCooldownMinutes: 240,
+          minConfidence: '0.65000000',
+          executionMode: 'COPILOT',
+          signalTtlMinutes: 30,
+          killSwitch: killSwitch,
+        ),
+      );
+
+  static PortfolioSummary defaultPortfolio() => PortfolioSummary(
+        balance: const BalanceData(
+          quoteCurrency: 'USDT',
+          initialBalanceQuote: '1000.00000000',
+          availableQuoteBalance: '949.95000000',
+          allocatedQuoteValue: '51.50000000',
+          totalEquityQuote: '1001.45000000',
+          dailyStartEquityQuote: '1000.00000000',
+          dailyPnlQuote: '1.45000000',
+          dailyDrawdownPct: '0.00000000',
+          realizedPnlQuote: '0.00000000',
+          unrealizedPnlQuote: '1.45000000',
+        ),
+        openPositions: [
+          OpenPositionItem(
+            positionId: 'pos-1',
+            symbol: 'BTC/USDT',
+            quantity: '0.00100000',
+            entryPrice: '50025.00000000',
+            costBasisQuote: '50.05000000',
+            currentPrice: '51500.00000000',
+            marketValueQuote: '51.50000000',
+            unrealizedPnlQuote: '1.45000000',
+            stopLossPrice: '48500.00000000',
+            takeProfitPrice: '53500.00000000',
+            openedAt: DateTime.utc(2026, 12, 8, 12, 0),
+          ),
+        ],
+      );
+
+  static List<SignalItem> defaultSignals() => [
+        SignalItem(
+          id: 'sig-pending-1',
+          symbol: 'ETH/USDT',
+          action: 'BUY',
+          timeframe: '4h',
+          status: 'PENDING_APPROVAL',
+          riskStatus: 'APPROVED',
+          confidence: '0.78000000',
+          entryPrice: '3000.00000000',
+          referencePrice: '3000.00000000',
+          stopLossPct: '0.03000000',
+          takeProfitPct: '0.07000000',
+          requestedSizePct: '0.05000000',
+          reasoning:
+              'EMA20 acima da EMA50 em velas 4h com RSI 58 e risco/retorno 2.33x.',
+          riskRejectionReasons: const [],
+          expiresAt: DateTime.now().toUtc().add(const Duration(minutes: 25)),
+          createdAt: DateTime.utc(2026, 12, 8, 16, 0),
+        ),
+        SignalItem(
+          id: 'sig-hold-1',
+          symbol: 'SOL/USDT',
+          action: 'HOLD',
+          timeframe: '4h',
+          status: 'APPROVED',
+          riskStatus: 'APPROVED',
+          confidence: '0.52000000',
+          reasoning: 'Mercado lateral sem confirmação de volume.',
+          riskRejectionReasons: const [],
+          createdAt: DateTime.utc(2026, 12, 8, 12, 0),
+        ),
+        SignalItem(
+          id: 'sig-blocked-1',
+          symbol: 'BTC/USDT',
+          action: 'BUY',
+          timeframe: '4h',
+          status: 'BLOCKED_BY_RISK',
+          riskStatus: 'REJECTED',
+          confidence: '0.60000000',
+          reasoning: 'Entrada especulativa.',
+          rejectionReason: 'Signal confidence 0.60 is below minimum 0.65.',
+          riskRejectionReasons: const ['CONFIDENCE_TOO_LOW'],
+          createdAt: DateTime.utc(2026, 12, 8, 8, 0),
+        ),
+      ];
+
+  static List<OrderItem> defaultOrders() => [
+        OrderItem(
+          id: 'ord-1',
+          signalId: 'sig-exec-1',
+          triggerSource: 'SIGNAL',
+          tradingMode: 'PAPER',
+          marketType: 'SPOT',
+          exchangeId: 'binance',
+          clientOrderId: 'paper-btc-001',
+          symbol: 'BTC/USDT',
+          side: 'BUY',
+          orderType: 'MARKET',
+          status: 'FILLED',
+          quantity: '0.00100000',
+          filledQuantity: '0.00100000',
+          averageFillPrice: '50025.00000000',
+          stopLossPrice: '48500.00000000',
+          takeProfitPrice: '53500.00000000',
+          notionalQuote: '50.00000000',
+          fee: '0.05000000',
+          feeCurrency: 'USDT',
+          filledAt: DateTime.utc(2026, 12, 8, 12, 0),
+          createdAt: DateTime.utc(2026, 12, 8, 12, 0),
+        ),
+      ];
+
+  static List<AgentRunItem> defaultAgentRuns() => [
+        AgentRunItem(
+          id: 'run-1',
+          symbol: 'ETH/USDT',
+          timeframe: '4h',
+          provider: 'mock',
+          modelName: 'mock-deterministic-v1',
+          status: 'SUCCESS',
+          latencyMs: 14,
+          signalId: 'sig-pending-1',
+          createdAt: DateTime.utc(2026, 12, 8, 16, 0),
+        ),
+        AgentRunItem(
+          id: 'run-2',
+          symbol: 'BTC/USDT',
+          timeframe: '4h',
+          provider: 'mock',
+          modelName: 'mock-deterministic-v1',
+          status: 'VALIDATION_ERROR',
+          latencyMs: 9,
+          errorMessage: 'Agent output symbol DOGE/USDT does not match BTC/USDT.',
+          createdAt: DateTime.utc(2026, 12, 8, 12, 0),
+        ),
+      ];
+
+  @override
+  void updateConnection({
+    required String baseUrl,
+    required String bearerToken,
+  }) {
+    calls.add('updateConnection:$baseUrl');
+  }
+
+  @override
+  Future<HealthStatus> getHealth() async {
+    calls.add('getHealth');
+    return health;
+  }
+
+  @override
+  Future<BotConfig> getConfig() async {
+    calls.add('getConfig');
+    return botConfig;
+  }
+
+  @override
+  Future<BotConfig> setKillSwitch({
+    required bool enabled,
+    String? reason,
+  }) async {
+    calls.add('setKillSwitch:$enabled');
+    if (killSwitchError != null) {
+      throw killSwitchError!;
+    }
+    lastKillSwitchValue = enabled;
+    botConfig = defaultBotConfig(killSwitch: enabled);
+    health = HealthStatus(
+      status: health.status,
+      tradingMode: health.tradingMode,
+      marketType: health.marketType,
+      exchangeId: health.exchangeId,
+      executionMode: health.executionMode,
+      killSwitch: enabled,
+      schedulerEnabled: health.schedulerEnabled,
+      llmProvider: health.llmProvider,
+      databaseDialect: health.databaseDialect,
+    );
+    return botConfig;
+  }
+
+  @override
+  Future<PortfolioSummary> getPortfolio() async {
+    calls.add('getPortfolio');
+    return portfolio;
+  }
+
+  @override
+  Future<PaginatedSignals> getSignals({
+    int limit = 20,
+    int offset = 0,
+    String? status,
+  }) async {
+    calls.add('getSignals:${status ?? 'ALL'}');
+    Iterable<SignalItem> filtered = signals;
+    if (status != null && status.isNotEmpty) {
+      final allowed = status.split(',').map((s) => s.trim()).toSet();
+      filtered = signals.where((item) => allowed.contains(item.status));
+    }
+    final list = filtered.toList();
+    return PaginatedSignals(
+      items: list.skip(offset).take(limit).toList(),
+      total: list.length,
+      limit: limit,
+      offset: offset,
+    );
+  }
+
+  @override
+  Future<SignalActionResult> approveSignal(String signalId) async {
+    calls.add('approveSignal:$signalId');
+    lastApprovedSignalId = signalId;
+    if (approveError != null) {
+      throw approveError!;
+    }
+    final idx = signals.indexWhere((s) => s.id == signalId);
+    final original = signals[idx];
+    final updated = SignalItem(
+      id: original.id,
+      symbol: original.symbol,
+      action: original.action,
+      timeframe: original.timeframe,
+      status: 'EXECUTED',
+      riskStatus: 'APPROVED',
+      confidence: original.confidence,
+      entryPrice: original.entryPrice,
+      referencePrice: original.referencePrice,
+      stopLossPct: original.stopLossPct,
+      takeProfitPct: original.takeProfitPct,
+      requestedSizePct: original.requestedSizePct,
+      reasoning: original.reasoning,
+      riskRejectionReasons: const [],
+      createdAt: original.createdAt,
+    );
+    signals = [
+      for (var i = 0; i < signals.length; i++) i == idx ? updated : signals[i],
+    ];
+    return SignalActionResult(
+      signal: updated,
+      execution: ExecutionSummary(
+        orderId: 'ord-new-1',
+        symbol: updated.symbol,
+        side: updated.action,
+        status: 'FILLED',
+        quantity: '0.01666667',
+        fillPrice: '3001.50000000',
+        notionalQuote: '50.00000000',
+        fee: '0.05000000',
+        feeCurrency: 'USDT',
+      ),
+    );
+  }
+
+  @override
+  Future<SignalActionResult> rejectSignal(
+    String signalId, {
+    String? reason,
+  }) async {
+    calls.add('rejectSignal:$signalId');
+    lastRejectedSignalId = signalId;
+    if (rejectError != null) {
+      throw rejectError!;
+    }
+    final idx = signals.indexWhere((s) => s.id == signalId);
+    final original = signals[idx];
+    final updated = SignalItem(
+      id: original.id,
+      symbol: original.symbol,
+      action: original.action,
+      timeframe: original.timeframe,
+      status: 'REJECTED_BY_USER',
+      riskStatus: original.riskStatus,
+      confidence: original.confidence,
+      reasoning: original.reasoning,
+      rejectionReason: reason ?? 'Rejected manually by user.',
+      riskRejectionReasons: const [],
+      createdAt: original.createdAt,
+    );
+    signals = [
+      for (var i = 0; i < signals.length; i++) i == idx ? updated : signals[i],
+    ];
+    return SignalActionResult(signal: updated);
+  }
+
+  @override
+  Future<PaginatedOrders> getOrders({int limit = 20, int offset = 0}) async {
+    calls.add('getOrders');
+    return PaginatedOrders(
+      items: orders.skip(offset).take(limit).toList(),
+      total: orders.length,
+      limit: limit,
+      offset: offset,
+    );
+  }
+
+  @override
+  Future<PaginatedAgentRuns> getAgentRuns({
+    int limit = 20,
+    int offset = 0,
+  }) async {
+    calls.add('getAgentRuns');
+    return PaginatedAgentRuns(
+      items: agentRuns.skip(offset).take(limit).toList(),
+      total: agentRuns.length,
+      limit: limit,
+      offset: offset,
+    );
+  }
+
+  @override
+  Future<MonitorCycleSummary> runMonitor() async {
+    calls.add('runMonitor');
+    return const MonitorCycleSummary(
+      skippedLocked: false,
+      expiredSignalsCount: 0,
+      stopLossTriggered: 0,
+      takeProfitTriggered: 0,
+      killSwitchTriggered: false,
+    );
+  }
+
+  @override
+  Future<AnalysisCycleSummary> runAgentCycle({String? symbol}) async {
+    calls.add('runAgentCycle');
+    return const AnalysisCycleSummary(
+      skippedLocked: false,
+      killSwitchActive: false,
+      timeframe: '4h',
+      items: [],
+    );
+  }
+}

@@ -1,0 +1,79 @@
+import 'package:ai_agent_cripto_app/app.dart';
+import 'package:ai_agent_cripto_app/services/config_storage.dart';
+import 'package:ai_agent_cripto_app/state/app_controller.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import 'fakes/fake_app_update_service.dart';
+import 'fakes/fake_trading_api_service.dart';
+
+void main() {
+  testWidgets(
+    'All 4 tabs and 3 portfolio segments render without overflow at 360x800',
+    (WidgetTester tester) async {
+      final previousOnError = FlutterError.onError;
+      final capturedErrors = <FlutterErrorDetails>[];
+      FlutterError.onError = (details) {
+        capturedErrors.add(details);
+      };
+
+      addTearDown(() {
+        FlutterError.onError = previousOnError;
+      });
+
+      await tester.binding.setSurfaceSize(const Size(360, 800));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final store = InMemoryStringStore();
+      final storage = ConfigStorage(secureStore: store, localStore: store);
+      await storage.save(
+        baseUrl: 'http://10.0.2.2:8000',
+        apiToken: 'token-360-test',
+      );
+      final controller = AppController(
+        storage: storage,
+        apiService: FakeTradingApiService(),
+        updateService: FakeAppUpdateService(),
+      );
+      await controller.initialize();
+
+      await tester.pumpWidget(AIAgentCriptoApp(controller: controller));
+      await tester.pumpAndSettle();
+
+      // Tab 1: Dashboard
+      expect(find.text('Equity Total'), findsOneWidget);
+      expect(find.text('1001.45 USDT'), findsOneWidget);
+
+      // Tab 2: Sinais
+      await tester.tap(find.text('Sinais'));
+      await tester.pumpAndSettle();
+      expect(find.text('Pendentes de Aprovação (1)'), findsOneWidget);
+
+      // Tab 3: Portfólio & Auditoria (Posições, Ordens, Agente)
+      await tester.tap(find.text('Portfólio'));
+      await tester.pumpAndSettle();
+      expect(find.text('BTC/USDT'), findsWidgets);
+
+      await tester.tap(find.text('Ordens'));
+      await tester.pumpAndSettle();
+      expect(find.text('SIGNAL'), findsOneWidget);
+
+      await tester.tap(find.text('Agente'));
+      await tester.pumpAndSettle();
+      expect(find.text('VALIDATION_ERROR'), findsOneWidget);
+
+      // Tab 4: Definições
+      await tester.tap(find.text('Definições'));
+      await tester.pumpAndSettle();
+      expect(find.text('Testar Ligação'), findsOneWidget);
+      expect(find.text('BTC/USDT, ETH/USDT, SOL/USDT'), findsOneWidget);
+
+      expect(tester.takeException(), isNull);
+      expect(
+        capturedErrors,
+        isEmpty,
+        reason: capturedErrors.map((e) => e.exceptionAsString()).join('\n'),
+      );
+    },
+  );
+}

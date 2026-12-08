@@ -1,0 +1,162 @@
+name: Android Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Versão da release sem prefixo v (ex.: 1.0.1)"
+        required: true
+        type: string
+      build_number:
+        description: "Build number Android (opcional; default usa github.run_number)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    name: Verify Backend & Flutter Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install backend dependencies and run pytest
+        working-directory: backend
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pytest -v
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Run Flutter analyze & tests
+        working-directory: app
+        run: |
+          flutter pub get
+          flutter analyze
+          flutter test
+
+  release_android:
+    name: Build & Publish Android APK Release
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Resolve version and build number
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            RAW_TAG="${GITHUB_REF_NAME}"
+            VERSION_NAME="${RAW_TAG#v}"
+          else
+            RAW_INPUT="${{ inputs.version }}"
+            VERSION_NAME="${RAW_INPUT#v}"
+          fi
+
+          if [[ -z "$VERSION_NAME" ]]; then
+            echo "VERSION_NAME cannot be empty" >&2
+            exit 1
+          fi
+
+          INPUT_BUILD="${{ inputs.build_number }}"
+          if [[ -n "$INPUT_BUILD" ]]; then
+            BUILD_NUMBER="$INPUT_BUILD"
+          else
+            BUILD_NUMBER="${{ github.run_number }}"
+          fi
+
+          echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
+          echo "tag_name=v$VERSION_NAME" >> "$GITHUB_OUTPUT"
+          echo "build_number=$BUILD_NUMBER" >> "$GITHUB_OUTPUT"
+
+      - name: Configure Android release signing (if keystore secret provided)
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [[ -n "$KEYSTORE_B64" ]]; then
+            KEYSTORE_FILE="${RUNNER_TEMP}/release-keystore.jks"
+            echo "$KEYSTORE_B64" | base64 --decode > "$KEYSTORE_FILE"
+            echo "ANDROID_KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+            echo "ANDROID_KEYSTORE_PASSWORD=$KEYSTORE_PASS" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_PASSWORD=$KEY_PASS" >> "$GITHUB_ENV"
+          else
+            echo "ANDROID_KEYSTORE_BASE64 not set; release APK will use debug signing fallback."
+          fi
+
+      - name: Build Android Release APK
+        working-directory: app
+        run: |
+          flutter pub get
+          flutter build apk --release \
+            --build-name="${{ steps.meta.outputs.version_name }}" \
+            --build-number="${{ steps.meta.outputs.build_number }}"
+
+      - name: Package APK, SHA-256 and release manifest
+        shell: bash
+        run: |
+          mkdir -p release-assets
+          APK_NAME="aiagentcripto-${{ steps.meta.outputs.tag_name }}.apk"
+          cp "app/build/app/outputs/flutter-apk/app-release.apk" "release-assets/${APK_NAME}"
+
+          pushd release-assets >/dev/null
+          sha256sum "${APK_NAME}" > "${APK_NAME}.sha256"
+          SHA256_HEX="$(awk '{print $1}' "${APK_NAME}.sha256")"
+          PUBLISHED_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+          cat <<EOF > release-manifest.json
+          {
+            "tag_name": "${{ steps.meta.outputs.tag_name }}",
+            "version": "${{ steps.meta.outputs.version_name }}",
+            "build_number": "${{ steps.meta.outputs.build_number }}",
+            "apk_filename": "${APK_NAME}",
+            "sha256": "${SHA256_HEX}",
+            "published_at": "${PUBLISHED_AT}"
+          }
+          EOF
+          popd >/dev/null
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag_name }}
+          name: AIAgentCripto ${{ steps.meta.outputs.tag_name }}
+          generate_release_notes: true
+          files: |
+            release-assets/*.apk
+            release-assets/*.apk.sha256
+            release-assets/release-manifest.json

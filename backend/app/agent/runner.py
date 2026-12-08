@@ -1,0 +1,264 @@
+"""Agent runner orchestrating context building, strict JSON validation, and audit logging."""
+
+import json
+import time
+from datetime import datetime, timezone
+from typing import Any, Dict, Optional
+
+from pydantic import BaseModel, ConfigDict, ValidationError
+from sqlalchemy.orm import Session
+
+from app.agent.context import SafeContextCollector
+from app.agent.providers import LLMProvider, LLMProviderError, SYSTEM_PROMPT
+from app.agent.schemas import parse_agent_output_json
+from app.config import Settings
+from app.db.models import AgentRunRow, BotConfigRow
+from app.db.session import ensure_bot_config
+from app.execution.base import OpenPositionView
+from app.execution.paper_broker import PaperBroker
+from app.market_data import IndicatorSnapshot, MarketDataProvider, TickerQuote
+from app.services.trading_service import submit_paper_signal
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class AgentRunOutcome(BaseModel):
+    """Summary of one AI agent run for a symbol/timeframe."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    agent_run_id: str
+    symbol: str
+    timeframe: str
+    provider: str
+    model_name: str
+    status: str
+    latency_ms: int
+    signal_id: Optional[str] = None
+    signal_status: Optional[str] = None
+    error_message: Optional[str] = None
+
+
+class TradingAgentRunner:
+    """Runs the AI agent for a single symbol and audits every attempt in agent_runs."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        broker: PaperBroker,
+        llm_provider: LLMProvider,
+        context_collector: Optional[SafeContextCollector] = None,
+    ) -> None:
+        self._settings = settings
+        self._broker = broker
+        self._llm = llm_provider
+        self._context_collector = context_collector or SafeContextCollector()
+
+    @property
+    def provider_name(self) -> str:
+        return self._llm.provider_name
+
+    @property
+    def model_name(self) -> str:
+        return self._llm.model_name
+
+    def build_input_context(
+        self,
+        symbol: str,
+        timeframe: str,
+        ticker: TickerQuote,
+        indicators: IndicatorSnapshot,
+        position_view: Optional[OpenPositionView],
+        bot_config: BotConfigRow,
+    ) -> Dict[str, Any]:
+        """Build isolated quantitative + sanitized context payload (zero secrets/tools)."""
+        untrusted_news = self._context_collector.collect(symbol)
+        position_payload: Optional[Dict[str, Any]] = None
+        if position_view is not None:
+            position_payload = {
+                "quantity": str(position_view.quantity),
+                "entry_price": str(position_view.entry_price),
+                "current_price": str(position_view.current_price),
+                "unrealized_pnl_quote": str(position_view.unrealized_pnl_quote),
+                "stop_loss_price": (
+                    str(position_view.stop_loss_price)
+                    if position_view.stop_loss_price is not None
+                    else None
+                ),
+                "take_profit_price": (
+                    str(position_view.take_profit_price)
+                    if position_view.take_profit_price is not None
+                    else None
+                ),
+            }
+
+        return {
+            "symbol": symbol,
+            "timeframe": timeframe,
+            "market": {
+                "bid": str(ticker.bid),
+                "ask": str(ticker.ask),
+                "last": str(ticker.last),
+            },
+            "indicators": {
+                "ema_20": (
+                    str(indicators.ema_20) if indicators.ema_20 is not None else None
+                ),
+                "ema_50": (
+                    str(indicators.ema_50) if indicators.ema_50 is not None else None
+                ),
+                "rsi_14": (
+                    str(indicators.rsi_14) if indicators.rsi_14 is not None else None
+                ),
+                "atr_14": (
+                    str(indicators.atr_14) if indicators.atr_14 is not None else None
+                ),
+            },
+            "open_position": position_payload,
+            "risk_limits": {
+                "market_type": "SPOT",
+                "max_position_size_pct": str(bot_config.max_position_size_pct),
+                "min_stop_loss_pct": str(bot_config.min_stop_loss_pct),
+                "max_stop_loss_pct": str(bot_config.max_stop_loss_pct),
+                "min_risk_reward_ratio": str(bot_config.min_risk_reward_ratio),
+                "min_confidence": str(bot_config.min_confidence),
+                "execution_mode": bot_config.execution_mode,
+            },
+            "external_context": untrusted_news,
+        }
+
+    def run_for_symbol(
+        self,
+        session: Session,
+        symbol: str,
+        timeframe: str,
+        ticker: TickerQuote,
+        indicators: IndicatorSnapshot,
+        market_data: Optional[MarketDataProvider] = None,
+        now: Optional[datetime] = None,
+    ) -> AgentRunOutcome:
+        """Invoke LLMProvider, strictly validate JSON, log AgentRunRow, and route through RiskEngine."""
+        eval_now = now or _utcnow()
+        bot_config = ensure_bot_config(session, self._settings)
+
+        positions = self._broker.get_open_positions(
+            tickers={symbol: ticker}, session=session
+        )
+        symbol_position = next((p for p in positions if p.symbol == symbol), None)
+
+        input_context = self.build_input_context(
+            symbol=symbol,
+            timeframe=timeframe,
+            ticker=ticker,
+            indicators=indicators,
+            position_view=symbol_position,
+            bot_config=bot_config,
+        )
+
+        start = time.monotonic()
+        try:
+            llm_response = self._llm.generate_signal(SYSTEM_PROMPT, input_context)
+        except LLMProviderError as exc:
+            latency_ms = max(0, int((time.monotonic() - start) * 1000))
+            run_row = AgentRunRow(
+                symbol=symbol,
+                timeframe=timeframe,
+                provider=self._llm.provider_name,
+                model_name=self._llm.model_name,
+                status="PROVIDER_ERROR",
+                latency_ms=latency_ms,
+                input_context_json=input_context,
+                raw_output_text=None,
+                error_message=str(exc),
+                signal_id=None,
+                created_at=eval_now,
+            )
+            session.add(run_row)
+            session.flush()
+            return AgentRunOutcome(
+                agent_run_id=run_row.id,
+                symbol=symbol,
+                timeframe=timeframe,
+                provider=run_row.provider,
+                model_name=run_row.model_name,
+                status=run_row.status,
+                latency_ms=run_row.latency_ms,
+                error_message=run_row.error_message,
+            )
+
+        try:
+            parsed_output = parse_agent_output_json(
+                llm_response.raw_text,
+                expected_symbol=symbol,
+                expected_timeframe=timeframe,
+            )
+        except (json.JSONDecodeError, ValidationError, ValueError) as exc:
+            run_row = AgentRunRow(
+                symbol=symbol,
+                timeframe=timeframe,
+                provider=llm_response.provider,
+                model_name=llm_response.model_name,
+                status="VALIDATION_ERROR",
+                latency_ms=llm_response.latency_ms,
+                input_context_json=input_context,
+                raw_output_text=llm_response.raw_text,
+                error_message=str(exc),
+                signal_id=None,
+                created_at=eval_now,
+            )
+            session.add(run_row)
+            session.flush()
+            return AgentRunOutcome(
+                agent_run_id=run_row.id,
+                symbol=symbol,
+                timeframe=timeframe,
+                provider=run_row.provider,
+                model_name=run_row.model_name,
+                status=run_row.status,
+                latency_ms=run_row.latency_ms,
+                error_message=run_row.error_message,
+            )
+
+        trade_signal = parsed_output.to_trade_signal()
+        signal_row, _, _, _ = submit_paper_signal(
+            session=session,
+            settings=self._settings,
+            broker=self._broker,
+            signal=trade_signal,
+            market_data=market_data,
+            ticker=ticker,
+            auto_execute=False,
+            model_name=llm_response.model_name,
+            now=eval_now,
+        )
+
+        run_row = AgentRunRow(
+            symbol=symbol,
+            timeframe=timeframe,
+            provider=llm_response.provider,
+            model_name=llm_response.model_name,
+            status="SUCCESS",
+            latency_ms=llm_response.latency_ms,
+            input_context_json=input_context,
+            raw_output_text=llm_response.raw_text,
+            error_message=None,
+            signal_id=signal_row.id,
+            created_at=eval_now,
+        )
+        session.add(run_row)
+        session.flush()
+
+        return AgentRunOutcome(
+            agent_run_id=run_row.id,
+            symbol=symbol,
+            timeframe=timeframe,
+            provider=run_row.provider,
+            model_name=run_row.model_name,
+            status=run_row.status,
+            latency_ms=run_row.latency_ms,
+            signal_id=signal_row.id,
+            signal_status=signal_row.status,
+            error_message=None,
+        )

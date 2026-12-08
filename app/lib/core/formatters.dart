@@ -1,0 +1,170 @@
+/// Pure decimal-safe string formatters for financial values and timestamps.
+library;
+
+String? _normalizeNumericString(String? raw) {
+  if (raw == null) {
+    return null;
+  }
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty) {
+    return null;
+  }
+  return trimmed;
+}
+
+({bool negative, String intPart, String fracPart})? _splitDecimal(String? raw) {
+  final cleaned = _normalizeNumericString(raw);
+  if (cleaned == null) {
+    return null;
+  }
+
+  var body = cleaned;
+  var negative = false;
+  if (body.startsWith('-')) {
+    negative = true;
+    body = body.substring(1);
+  } else if (body.startsWith('+')) {
+    body = body.substring(1);
+  }
+
+  if (body.isEmpty) {
+    return null;
+  }
+
+  final parts = body.split('.');
+  if (parts.length > 2) {
+    return null;
+  }
+  final rawInt = parts[0].isEmpty ? '0' : parts[0];
+  final rawFrac = parts.length == 2 ? parts[1] : '';
+
+  if (!RegExp(r'^\d+$').hasMatch(rawInt)) {
+    return null;
+  }
+  if (rawFrac.isNotEmpty && !RegExp(r'^\d+$').hasMatch(rawFrac)) {
+    return null;
+  }
+
+  final trimmedInt = rawInt.replaceFirst(RegExp(r'^0+(?=\d)'), '');
+  return (
+    negative: negative && !(trimmedInt == '0' && !RegExp(r'[1-9]').hasMatch(rawFrac)),
+    intPart: trimmedInt,
+    fracPart: rawFrac,
+  );
+}
+
+String formatDecimal(
+  String? raw, {
+  int minDecimals = 2,
+  int maxDecimals = 4,
+}) {
+  final parsed = _splitDecimal(raw);
+  if (parsed == null) {
+    return '--';
+  }
+
+  var frac = parsed.fracPart.replaceFirst(RegExp(r'0+$'), '');
+  if (frac.length > maxDecimals) {
+    frac = frac.substring(0, maxDecimals);
+    frac = frac.replaceFirst(RegExp(r'0+$'), '');
+  }
+  if (frac.length < minDecimals) {
+    frac = frac.padRight(minDecimals, '0');
+  }
+
+  final sign = parsed.negative ? '-' : '';
+  if (frac.isEmpty) {
+    return '$sign${parsed.intPart}';
+  }
+  return '$sign${parsed.intPart}.$frac';
+}
+
+String formatUsdt(String? raw, {int decimals = 2}) {
+  final formatted = formatDecimal(
+    raw,
+    minDecimals: decimals,
+    maxDecimals: decimals < 4 ? 4 : decimals,
+  );
+  if (formatted == '--') {
+    return '--';
+  }
+  return '$formatted USDT';
+}
+
+String formatSignedUsdt(String? raw) {
+  final parsed = _splitDecimal(raw);
+  if (parsed == null) {
+    return '--';
+  }
+  final formatted = formatDecimal(raw, minDecimals: 2, maxDecimals: 4);
+  if (formatted == '--') {
+    return '--';
+  }
+  if (parsed.negative || formatted == '0.00') {
+    return '$formatted USDT';
+  }
+  return '+$formatted USDT';
+}
+
+/// Converts a ratio string like "0.03" into "3.00%" without floating-point drift.
+String formatPercent(String? rawRatio, {int decimals = 2}) {
+  final parsed = _splitDecimal(rawRatio);
+  if (parsed == null) {
+    return '--';
+  }
+  final paddedFrac = parsed.fracPart.padRight(2, '0');
+  final shiftedInt = '${parsed.intPart}${paddedFrac.substring(0, 2)}';
+  final shiftedFrac = paddedFrac.substring(2);
+  final shiftedRaw =
+      '${parsed.negative ? '-' : ''}$shiftedInt${shiftedFrac.isEmpty ? '' : '.$shiftedFrac'}';
+  final formatted = formatDecimal(
+    shiftedRaw,
+    minDecimals: decimals,
+    maxDecimals: decimals,
+  );
+  return formatted == '--' ? '--' : '$formatted%';
+}
+
+String formatRemainingTtl(DateTime? expiresAt, {DateTime? now}) {
+  if (expiresAt == null) {
+    return 'Sem TTL';
+  }
+  final ref = (now ?? DateTime.now().toUtc()).toUtc();
+  final diff = expiresAt.toUtc().difference(ref);
+  if (diff.isNegative || diff.inSeconds == 0) {
+    return 'Expirado';
+  }
+  if (diff.inMinutes < 1) {
+    return 'Expira em ${diff.inSeconds}s';
+  }
+  if (diff.inHours < 1) {
+    return 'Expira em ${diff.inMinutes}m';
+  }
+  final remMinutes = diff.inMinutes % 60;
+  return 'Expira em ${diff.inHours}h ${remMinutes}m';
+}
+
+String formatShortDateTime(DateTime? dt) {
+  if (dt == null) {
+    return '--';
+  }
+  final local = dt.toLocal();
+  final day = local.day.toString().padLeft(2, '0');
+  final month = local.month.toString().padLeft(2, '0');
+  final hour = local.hour.toString().padLeft(2, '0');
+  final min = local.minute.toString().padLeft(2, '0');
+  return '$day/$month $hour:$min';
+}
+
+bool isNegativeDecimal(String? raw) {
+  final parsed = _splitDecimal(raw);
+  return parsed?.negative ?? false;
+}
+
+bool isPositiveDecimal(String? raw) {
+  final parsed = _splitDecimal(raw);
+  if (parsed == null || parsed.negative) {
+    return false;
+  }
+  return parsed.intPart != '0' || RegExp(r'[1-9]').hasMatch(parsed.fracPart);
+}

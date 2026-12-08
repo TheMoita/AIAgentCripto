@@ -1,0 +1,164 @@
+import '../core/network/api_client.dart';
+import '../models/models.dart';
+
+abstract class TradingApiService {
+  void updateConnection({
+    required String baseUrl,
+    required String bearerToken,
+  });
+
+  Future<HealthStatus> getHealth();
+  Future<BotConfig> getConfig();
+  Future<BotConfig> setKillSwitch({required bool enabled, String? reason});
+  Future<PortfolioSummary> getPortfolio();
+  Future<PaginatedSignals> getSignals({
+    int limit = 20,
+    int offset = 0,
+    String? status,
+  });
+  Future<SignalActionResult> approveSignal(String signalId);
+  Future<SignalActionResult> rejectSignal(String signalId, {String? reason});
+  Future<PaginatedOrders> getOrders({int limit = 20, int offset = 0});
+  Future<PaginatedAgentRuns> getAgentRuns({int limit = 20, int offset = 0});
+  Future<MonitorCycleSummary> runMonitor();
+  Future<AnalysisCycleSummary> runAgentCycle({String? symbol});
+}
+
+class HttpTradingApiService implements TradingApiService {
+  HttpTradingApiService({required this._apiClient});
+
+  final ApiClient _apiClient;
+
+  @override
+  void updateConnection({
+    required String baseUrl,
+    required String bearerToken,
+  }) {
+    _apiClient.updateConfig(baseUrl: baseUrl, bearerToken: bearerToken);
+  }
+
+  @override
+  Future<HealthStatus> getHealth() async {
+    final json = await _apiClient.getJson('/health', authenticated: false);
+    return HealthStatus.fromJson(json);
+  }
+
+  @override
+  Future<BotConfig> getConfig() async {
+    final json = await _apiClient.getJson('/api/v1/config');
+    return BotConfig.fromJson(json);
+  }
+
+  @override
+  Future<BotConfig> setKillSwitch({
+    required bool enabled,
+    String? reason,
+  }) async {
+    final payload = <String, dynamic>{
+      'enabled': enabled,
+      if (reason != null && reason.trim().isNotEmpty) 'reason': reason.trim(),
+    };
+    final json = await _apiClient.postJson(
+      '/api/v1/config/kill-switch',
+      body: payload,
+    );
+    return BotConfig.fromJson(json);
+  }
+
+  @override
+  Future<PortfolioSummary> getPortfolio() async {
+    final json = await _apiClient.getJson('/api/v1/portfolio');
+    return PortfolioSummary.fromJson(json);
+  }
+
+  @override
+  Future<PaginatedSignals> getSignals({
+    int limit = 20,
+    int offset = 0,
+    String? status,
+  }) async {
+    final query = <String, String>{
+      'limit': limit.toString(),
+      'offset': offset.toString(),
+      if (status != null && status.trim().isNotEmpty) 'status': status.trim(),
+    };
+    final json = await _apiClient.getJson(
+      '/api/v1/signals',
+      queryParameters: query,
+    );
+    return PaginatedSignals.fromJson(json);
+  }
+
+  @override
+  Future<SignalActionResult> approveSignal(String signalId) async {
+    final json = await _apiClient.postJson(
+      '/api/v1/signals/$signalId/approve',
+      body: const <String, dynamic>{},
+    );
+    return SignalActionResult.fromJson(json);
+  }
+
+  @override
+  Future<SignalActionResult> rejectSignal(
+    String signalId, {
+    String? reason,
+  }) async {
+    final json = await _apiClient.postJson(
+      '/api/v1/signals/$signalId/reject',
+      body: <String, dynamic>{
+        if (reason != null && reason.trim().isNotEmpty) 'reason': reason.trim(),
+      },
+    );
+    return SignalActionResult.fromJson(json);
+  }
+
+  @override
+  Future<PaginatedOrders> getOrders({
+    int limit = 20,
+    int offset = 0,
+  }) async {
+    final json = await _apiClient.getJson(
+      '/api/v1/orders',
+      queryParameters: {
+        'limit': limit.toString(),
+        'offset': offset.toString(),
+      },
+    );
+    return PaginatedOrders.fromJson(json);
+  }
+
+  @override
+  Future<PaginatedAgentRuns> getAgentRuns({
+    int limit = 20,
+    int offset = 0,
+  }) async {
+    final json = await _apiClient.getJson(
+      '/api/v1/agent/runs',
+      queryParameters: {
+        'limit': limit.toString(),
+        'offset': offset.toString(),
+      },
+    );
+    return PaginatedAgentRuns.fromJson(json);
+  }
+
+  @override
+  Future<MonitorCycleSummary> runMonitor() async {
+    final json = await _apiClient.postJson(
+      '/api/v1/monitor/run',
+      body: const <String, dynamic>{},
+    );
+    return MonitorCycleSummary.fromJson(json);
+  }
+
+  @override
+  Future<AnalysisCycleSummary> runAgentCycle({String? symbol}) async {
+    final json = await _apiClient.postJson(
+      '/api/v1/agent/run-cycle',
+      body: <String, dynamic>{
+        if (symbol != null && symbol.trim().isNotEmpty) 'symbol': symbol.trim(),
+      },
+    );
+    return AnalysisCycleSummary.fromJson(json);
+  }
+}
