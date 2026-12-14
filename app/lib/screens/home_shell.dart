@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 
+import '../core/theme/phantom_theme.dart';
 import '../state/app_controller.dart';
+import '../widgets/floating_nav_island.dart';
 import 'dashboard_screen.dart';
 import 'portfolio_audit_screen.dart';
 import 'settings_screen.dart';
@@ -18,13 +20,10 @@ class HomeShell extends StatefulWidget {
 class _HomeShellState extends State<HomeShell> {
   int _currentIndex = 0;
 
-  String _titleForIndex(int index, String executionMode) {
-    return switch (index) {
-      0 => 'Dashboard',
-      1 => executionMode == 'AUTONOMOUS' ? 'Sinais · Autónomo' : 'Sinais · Copiloto',
-      2 => 'Portfólio & Auditoria',
-      _ => 'Definições',
-    };
+  void _openPortfolio() {
+    setState(() {
+      _currentIndex = 2;
+    });
   }
 
   void _openSettings() {
@@ -39,14 +38,11 @@ class _HomeShellState extends State<HomeShell> {
       listenable: widget.controller,
       builder: (context, _) {
         final pendingCount = widget.controller.pendingSignals.length;
-        final executionMode =
-            widget.controller.botConfig?.riskConfig.executionMode ??
-            widget.controller.health?.executionMode ??
-            'COPILOT';
         final pages = [
           DashboardScreen(
             controller: widget.controller,
             onOpenSettings: _openSettings,
+            onOpenPortfolio: _openPortfolio,
           ),
           SignalsScreen(
             controller: widget.controller,
@@ -60,51 +56,28 @@ class _HomeShellState extends State<HomeShell> {
         ];
 
         return Scaffold(
-          appBar: AppBar(
-            title: Text(_titleForIndex(_currentIndex, executionMode)),
-            centerTitle: false,
-            automaticallyImplyLeading: false,
-          ),
-          body: IndexedStack(
-            index: _currentIndex,
-            children: pages,
-          ),
-          bottomNavigationBar: BottomNavigationBar(
-            type: BottomNavigationBarType.fixed,
-            currentIndex: _currentIndex,
-            onTap: (index) {
-              setState(() {
-                _currentIndex = index;
-              });
-            },
-            items: [
-              const BottomNavigationBarItem(
-                icon: Icon(Icons.dashboard_outlined),
-                activeIcon: Icon(Icons.dashboard),
-                label: 'Dashboard',
-              ),
-              BottomNavigationBarItem(
-                icon: Badge(
-                  isLabelVisible: pendingCount > 0,
-                  label: Text(pendingCount.toString()),
-                  child: const Icon(Icons.bolt_outlined),
+          backgroundColor: PhantomColors.background,
+          extendBody: true,
+          body: Stack(
+            children: [
+              Positioned.fill(
+                child: IndexedStack(
+                  index: _currentIndex,
+                  children: pages,
                 ),
-                activeIcon: Badge(
-                  isLabelVisible: pendingCount > 0,
-                  label: Text(pendingCount.toString()),
-                  child: const Icon(Icons.bolt),
+              ),
+              Align(
+                alignment: Alignment.bottomCenter,
+                child: FloatingNavIsland(
+                  selectedIndex: _currentIndex,
+                  pendingSignalsCount: pendingCount,
+                  cycleRunning: widget.controller.isCycleRunning,
+                  onSelected: (index) {
+                    setState(() {
+                      _currentIndex = index;
+                    });
+                  },
                 ),
-                label: 'Sinais',
-              ),
-              const BottomNavigationBarItem(
-                icon: Icon(Icons.account_balance_wallet_outlined),
-                activeIcon: Icon(Icons.account_balance_wallet),
-                label: 'Portfólio',
-              ),
-              const BottomNavigationBarItem(
-                icon: Icon(Icons.settings_outlined),
-                activeIcon: Icon(Icons.settings),
-                label: 'Definições',
               ),
             ],
           ),

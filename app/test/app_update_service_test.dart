@@ -197,7 +197,7 @@ void main() {
       await tester.pumpWidget(AIAgentCriptoApp(controller: controller));
       await tester.pumpAndSettle();
 
-      await tester.tap(find.text('Definições'));
+      await tester.tap(find.byKey(const Key('nav_tab_settings')));
       await tester.pumpAndSettle();
 
       final settingsScrollable = find

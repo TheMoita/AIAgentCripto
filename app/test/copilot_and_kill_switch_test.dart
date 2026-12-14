@@ -5,6 +5,7 @@ import 'package:ai_agent_cripto_app/screens/settings_screen.dart';
 import 'package:ai_agent_cripto_app/screens/signals_screen.dart';
 import 'package:ai_agent_cripto_app/services/config_storage.dart';
 import 'package:ai_agent_cripto_app/state/app_controller.dart';
+import 'package:ai_agent_cripto_app/widgets/floating_nav_island.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -37,45 +38,89 @@ Future<({AppController controller, FakeTradingApiService api})> _buildTestApp(
 }
 
 void main() {
-  testWidgets('Dashboard Kill Switch requires explicit confirmation dialog', (
-    WidgetTester tester,
-  ) async {
-    final setup = await _buildTestApp(tester);
-    final dashboardScrollable = find.descendant(
-      of: find.byType(DashboardScreen),
-      matching: find.byType(Scrollable),
-    );
+  testWidgets(
+    'Phantom Dashboard, Floating Island morphing, Kill Switch confirmation & position tap',
+    (WidgetTester tester) async {
+      final setup = await _buildTestApp(tester);
 
-    expect(find.text('KILL SWITCH OFF'), findsOneWidget);
-    await tester.scrollUntilVisible(
-      find.byKey(const Key('kill_switch_action_button')),
-      200,
-      scrollable: dashboardScrollable,
-    );
-    await tester.tap(find.byKey(const Key('kill_switch_action_button')));
-    await tester.pumpAndSettle();
+      // Compact Phantom top bar + Hero Equity
+      expect(find.text('CAIA'), findsOneWidget);
+      expect(find.text('COPILOTO'), findsOneWidget);
+      expect(find.text('PAPER'), findsOneWidget);
+      expect(find.text('1001.45 USDT'), findsOneWidget);
 
-    // Dialog shown; cancelling does NOT call API
-    expect(find.text('Ativar Kill Switch?'), findsOneWidget);
-    await tester.tap(find.text('Cancelar'));
-    await tester.pumpAndSettle();
-    expect(setup.api.lastKillSwitchValue, isNull);
+      // Floating island shows ONLY active tab label ("Dashboard"), hiding inactive labels
+      final island = find.byType(FloatingNavIsland);
+      expect(island, findsOneWidget);
+      expect(
+        find.descendant(of: island, matching: find.text('Dashboard')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: island, matching: find.text('Sinais')),
+        findsNothing,
+      );
+      expect(
+        find.descendant(of: island, matching: find.text('Portfólio')),
+        findsNothing,
+      );
+      expect(
+        find.descendant(of: island, matching: find.text('Definições')),
+        findsNothing,
+      );
 
-    // Re-open and confirm
-    await tester.tap(find.byKey(const Key('kill_switch_action_button')));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Ativar'));
-    await tester.pumpAndSettle();
+      // Normal state has no Kill Switch banner
+      expect(find.byKey(const Key('kill_switch_banner')), findsNothing);
 
-    expect(setup.api.lastKillSwitchValue, isTrue);
-    expect(find.text('Desativar Kill Switch'), findsOneWidget);
-    await tester.scrollUntilVisible(
-      find.text('KILL SWITCH ON'),
-      -200,
-      scrollable: dashboardScrollable,
-    );
-    expect(find.text('KILL SWITCH ON'), findsOneWidget);
-  });
+      // Tap Kill Switch quick action -> bottom sheet confirmation
+      await tester.tap(find.byKey(const Key('kill_switch_action_button')));
+      await tester.pumpAndSettle();
+
+      // Cancelling does NOT call API
+      expect(find.text('Ativar Kill Switch?'), findsOneWidget);
+      await tester.tap(find.text('Cancelar'));
+      await tester.pumpAndSettle();
+      expect(setup.api.lastKillSwitchValue, isNull);
+
+      // Re-open and confirm
+      await tester.tap(find.byKey(const Key('kill_switch_action_button')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Ativar'));
+      await tester.pumpAndSettle();
+
+      expect(setup.api.lastKillSwitchValue, isTrue);
+      expect(find.byKey(const Key('kill_switch_banner')), findsOneWidget);
+      expect(find.text('Kill Switch Ativo'), findsOneWidget);
+
+      // Deactivate again via bottom sheet
+      await tester.tap(find.byKey(const Key('kill_switch_action_button')));
+      await tester.pumpAndSettle();
+      expect(find.text('Desativar Kill Switch?'), findsOneWidget);
+      await tester.tap(find.text('Desativar'));
+      await tester.pumpAndSettle();
+
+      expect(setup.api.lastKillSwitchValue, isFalse);
+      expect(find.byKey(const Key('kill_switch_banner')), findsNothing);
+
+      // Tap open position preview tile -> opens Portfólio tab
+      final dashboardScrollable = find.descendant(
+        of: find.byType(DashboardScreen),
+        matching: find.byType(Scrollable),
+      );
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('dashboard_position_BTC/USDT')),
+        200,
+        scrollable: dashboardScrollable,
+      );
+      await tester.tap(find.byKey(const Key('dashboard_position_BTC/USDT')));
+      await tester.pumpAndSettle();
+
+      expect(
+        find.descendant(of: island, matching: find.text('Portfólio')),
+        findsOneWidget,
+      );
+    },
+  );
 
   testWidgets('Copilot approve & reject flows and 409 Conflict handling', (
     WidgetTester tester,
@@ -83,14 +128,24 @@ void main() {
     final fakeApi = FakeTradingApiService();
     await _buildTestApp(tester, fakeApi: fakeApi);
 
-    // Switch to Tab 2 (Sinais)
-    await tester.tap(find.text('Sinais'));
+    // Switch to Tab 2 (Sinais) via floating island
+    await tester.tap(find.byKey(const Key('nav_tab_signals')));
     await tester.pumpAndSettle();
 
-    final signalsScrollable = find.descendant(
-      of: find.byType(SignalsScreen),
-      matching: find.byType(Scrollable),
-    ).first;
+    expect(
+      find.descendant(
+        of: find.byType(FloatingNavIsland),
+        matching: find.text('Sinais'),
+      ),
+      findsOneWidget,
+    );
+
+    final signalsScrollable = find
+        .descendant(
+          of: find.byType(SignalsScreen),
+          matching: find.byType(Scrollable),
+        )
+        .first;
 
     expect(find.text('Pendentes de Aprovação (1)'), findsOneWidget);
 
@@ -103,7 +158,7 @@ void main() {
     expect(find.text('HOLD · Informativo'), findsOneWidget);
     expect(find.text('APPROVED'), findsNothing);
 
-    // Verify all 4 filter chips fit on a single horizontal row inside SingleChildScrollView
+    // Verify all 4 filter pills fit on a single horizontal row inside SingleChildScrollView
     expect(find.byKey(const Key('signal_filters_scroll')), findsOneWidget);
     final todosCenterY = tester.getCenter(find.text('Todos')).dy;
     final pendentesCenterY = tester.getCenter(find.text('Pendentes')).dy;
@@ -161,7 +216,7 @@ void main() {
     final fakeApi = FakeTradingApiService();
     await _buildTestApp(tester, fakeApi: fakeApi);
 
-    await tester.tap(find.text('Sinais'));
+    await tester.tap(find.byKey(const Key('nav_tab_signals')));
     await tester.pumpAndSettle();
 
     await tester.tap(find.text('Rejeitar'));
@@ -175,7 +230,7 @@ void main() {
   });
 
   testWidgets(
-    'Dashboard 202 cycle trigger shows indicator and auto-refreshes when complete',
+    'Dashboard 202 cycle trigger shows indicator + island dot and auto-refreshes when complete',
     (WidgetTester tester) async {
       final fakeApi = FakeTradingApiService();
       final setup = await _buildTestApp(
@@ -183,23 +238,14 @@ void main() {
         fakeApi: fakeApi,
         cyclePollInterval: const Duration(milliseconds: 500),
       );
-      final dashboardScrollable = find.descendant(
-        of: find.byType(DashboardScreen),
-        matching: find.byType(Scrollable),
-      );
 
-      await tester.drag(dashboardScrollable, const Offset(0, -300));
-      await tester.pumpAndSettle();
-      await tester.ensureVisible(
-        find.byKey(const Key('run_agent_cycle_button')),
-      );
-      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('run_agent_cycle_button')));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 100));
 
       expect(find.text('Ciclo AI iniciado em segundo plano.'), findsOneWidget);
       expect(find.byKey(const Key('cycle_running_indicator')), findsOneWidget);
+      expect(find.byKey(const Key('island_cycle_dot')), findsOneWidget);
 
       // Polling while cycleRunning=true keeps indicator active
       await tester.pump(const Duration(milliseconds: 500));
@@ -219,6 +265,7 @@ void main() {
 
       expect(setup.controller.isCycleRunning, isFalse);
       expect(find.byKey(const Key('cycle_running_indicator')), findsNothing);
+      expect(find.byKey(const Key('island_cycle_dot')), findsNothing);
       expect(
         fakeApi.calls.sublist(callsBefore),
         containsAll(['getHealth', 'getPortfolio', 'getAgentRuns']),
@@ -227,7 +274,7 @@ void main() {
   );
 
   testWidgets(
-    'AUTONOMOUS mode hides empty pending block and Settings edits config cleanly',
+    'AUTONOMOUS mode hides empty pending block and Settings updates config + connection banner',
     (WidgetTester tester) async {
       final fakeApi = FakeTradingApiService(
         initialHealth: FakeTradingApiService.defaultHealth(
@@ -244,15 +291,28 @@ void main() {
       final setup = await _buildTestApp(tester, fakeApi: fakeApi);
 
       // Signals tab in AUTONOMOUS mode with 0 pending hides 'Sem sinais pendentes'
-      await tester.tap(find.text('Sinais'));
+      await tester.tap(find.byKey(const Key('nav_tab_signals')));
       await tester.pumpAndSettle();
-      expect(find.text('Sinais · Autónomo'), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byType(SignalsScreen),
+          matching: find.text('AUTÓNOMO'),
+        ),
+        findsOneWidget,
+      );
       expect(find.text('Sem sinais pendentes'), findsNothing);
       expect(find.text('Histórico de Sinais'), findsOneWidget);
 
-      // Settings tab: edit execution mode, universe mode, whitelist & save
-      await tester.tap(find.text('Definições'));
+      // Settings tab: test connection first, then switch execution mode & scanner and save
+      await tester.tap(find.byKey(const Key('nav_tab_settings')));
       await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('settings_test_button')));
+      await tester.pumpAndSettle();
+      expect(
+        find.text('Ligação OK: PAPER · SPOT · AUTONOMOUS'),
+        findsOneWidget,
+      );
 
       final settingsScrollable = find
           .descendant(
@@ -260,10 +320,11 @@ void main() {
             matching: find.byType(Scrollable),
           )
           .first;
-      await tester.drag(settingsScrollable, const Offset(0, -350));
+      await tester.drag(settingsScrollable, const Offset(0, -400));
       await tester.pumpAndSettle();
 
-      await tester.tap(find.text('Scanner'));
+      await tester.tap(find.byKey(const Key('exec_mode_copilot')));
+      await tester.tap(find.byKey(const Key('universe_mode_scanner')));
       await tester.pumpAndSettle();
 
       await tester.enterText(
@@ -293,6 +354,10 @@ void main() {
 
       expect(fakeApi.calls, contains('updateConfig'));
       expect(
+        setup.controller.botConfig?.riskConfig.executionMode,
+        'COPILOT',
+      );
+      expect(
         setup.controller.botConfig?.riskConfig.universeMode,
         'DYNAMIC_SCANNER',
       );
@@ -302,6 +367,17 @@ void main() {
       );
       expect(setup.controller.botConfig?.riskConfig.maxOpenPositions, 4);
       expect(setup.controller.botConfig?.riskConfig.slCooldownHours, 12);
+
+      // Scroll back up to confirm connection banner updated dynamically to COPILOT
+      await tester.scrollUntilVisible(
+        find.text('Ligação OK: PAPER · SPOT · COPILOT'),
+        -400,
+        scrollable: settingsScrollable,
+      );
+      expect(
+        find.text('Ligação OK: PAPER · SPOT · COPILOT'),
+        findsOneWidget,
+      );
     },
   );
 }

@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import '../core/theme/phantom_theme.dart';
+
 class MetricCard extends StatelessWidget {
   const MetricCard({
     super.key,
@@ -28,7 +30,7 @@ class MetricCard extends StatelessWidget {
             Text(
               label,
               style: theme.textTheme.labelMedium?.copyWith(
-                color: theme.colorScheme.onSurfaceVariant,
+                color: PhantomColors.textSecondary,
               ),
             ),
             const SizedBox(height: 6),
@@ -38,9 +40,10 @@ class MetricCard extends StatelessWidget {
               child: Text(
                 value,
                 maxLines: 1,
-                style: theme.textTheme.titleMedium?.copyWith(
+                style: tabularStyle(
+                  theme.textTheme.titleMedium,
                   fontWeight: FontWeight.w700,
-                  color: valueColor ?? theme.colorScheme.onSurface,
+                  color: valueColor ?? PhantomColors.textPrimary,
                 ),
               ),
             ),
@@ -48,8 +51,9 @@ class MetricCard extends StatelessWidget {
               const SizedBox(height: 4),
               Text(
                 subtitle!,
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: theme.colorScheme.onSurfaceVariant,
+                style: tabularStyle(
+                  theme.textTheme.bodySmall,
+                  color: PhantomColors.textSecondary,
                 ),
               ),
             ],

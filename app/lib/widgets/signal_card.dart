@@ -1,28 +1,30 @@
 import 'package:flutter/material.dart';
 
 import '../core/formatters.dart';
+import '../core/theme/phantom_theme.dart';
 import '../models/signal_item.dart';
 import 'status_badge.dart';
+import 'token_avatar.dart';
 
 Color _actionColor(String action) {
   return switch (action) {
-    'BUY' => const Color(0xFF16A34A),
-    'SELL' => const Color(0xFFDC2626),
-    _ => const Color(0xFF64748B),
+    'BUY' => PhantomColors.positive,
+    'SELL' => PhantomColors.negative,
+    _ => PhantomColors.textSecondary,
   };
 }
 
 Color _statusColor(String status) {
   return switch (status) {
-    'PENDING_APPROVAL' => const Color(0xFFD97706),
-    'EXECUTED' => const Color(0xFF16A34A),
-    'APPROVED' => const Color(0xFF2563EB),
+    'PENDING_APPROVAL' => PhantomColors.warning,
+    'EXECUTED' => PhantomColors.positive,
+    'APPROVED' => PhantomColors.accent,
     'BLOCKED_BY_RISK' ||
     'REJECTED_BY_USER' ||
     'EXECUTION_FAILED' =>
-      const Color(0xFFDC2626),
-    'EXPIRED' => const Color(0xFF64748B),
-    _ => const Color(0xFF475569),
+      PhantomColors.negative,
+    'EXPIRED' => PhantomColors.textSecondary,
+    _ => PhantomColors.textSecondary,
   };
 }
 
@@ -50,10 +52,10 @@ class PendingSignalCard extends StatelessWidget {
     return Card(
       margin: EdgeInsets.zero,
       shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(12),
+        borderRadius: BorderRadius.circular(20),
         side: BorderSide(
-          color: const Color(0xFFD97706).withValues(alpha: 0.7),
-          width: 1.5,
+          color: PhantomColors.warning.withValues(alpha: 0.55),
+          width: 1.4,
         ),
       ),
       child: Padding(
@@ -61,53 +63,71 @@ class PendingSignalCard extends StatelessWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Wrap(
-              spacing: 6,
-              runSpacing: 6,
-              crossAxisAlignment: WrapCrossAlignment.center,
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(
-                  signal.symbol,
-                  style: theme.textTheme.titleMedium?.copyWith(
-                    fontWeight: FontWeight.w800,
+                TokenAvatar(symbol: signal.symbol, size: 34),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      Text(
+                        signal.symbol,
+                        style: theme.textTheme.titleMedium?.copyWith(
+                          fontWeight: FontWeight.w800,
+                          color: PhantomColors.textPrimary,
+                        ),
+                      ),
+                      StatusBadge(label: signal.action, color: actionColor),
+                      StatusBadge(
+                        label:
+                            'Conf. ${formatPercent(signal.confidence, decimals: 0)}',
+                        color: PhantomColors.accent,
+                      ),
+                      StatusBadge(
+                        label: ttlLabel,
+                        color: isExpiredLocally
+                            ? PhantomColors.negative
+                            : PhantomColors.warning,
+                        icon: Icons.timer_outlined,
+                      ),
+                    ],
                   ),
-                ),
-                StatusBadge(label: signal.action, color: actionColor),
-                StatusBadge(
-                  label: 'Conf. ${formatPercent(signal.confidence, decimals: 0)}',
-                  color: theme.colorScheme.primary,
-                ),
-                StatusBadge(
-                  label: ttlLabel,
-                  color: isExpiredLocally
-                      ? const Color(0xFFDC2626)
-                      : const Color(0xFFD97706),
-                  icon: Icons.timer_outlined,
                 ),
               ],
             ),
-            const SizedBox(height: 10),
+            const SizedBox(height: 12),
             _SignalMetricsGrid(signal: signal),
-            const SizedBox(height: 10),
-            Text(
+            const SizedBox(height: 12),
+            const Text(
               'Raciocínio da IA',
-              style: theme.textTheme.labelMedium?.copyWith(
+              style: TextStyle(
+                fontSize: 12,
                 fontWeight: FontWeight.w700,
-                color: theme.colorScheme.onSurfaceVariant,
+                color: PhantomColors.textSecondary,
               ),
             ),
             const SizedBox(height: 4),
-            Text(signal.reasoning, style: theme.textTheme.bodyMedium),
-            const SizedBox(height: 12),
+            Text(
+              signal.reasoning,
+              style: theme.textTheme.bodyMedium?.copyWith(
+                color: PhantomColors.textPrimary,
+                height: 1.38,
+              ),
+            ),
+            const SizedBox(height: 14),
             Row(
               children: [
                 Expanded(
                   child: FilledButton.icon(
                     onPressed: isProcessing ? null : onApprove,
                     style: FilledButton.styleFrom(
-                      backgroundColor: const Color(0xFF16A34A),
-                      foregroundColor: Colors.white,
-                      minimumSize: const Size(0, 42),
+                      backgroundColor: PhantomColors.positive,
+                      foregroundColor: PhantomColors.background,
+                      minimumSize: const Size(0, 44),
                     ),
                     icon: isProcessing
                         ? const SizedBox(
@@ -115,23 +135,25 @@ class PendingSignalCard extends StatelessWidget {
                             height: 14,
                             child: CircularProgressIndicator(
                               strokeWidth: 2,
-                              color: Colors.white,
+                              color: PhantomColors.background,
                             ),
                           )
-                        : const Icon(Icons.check, size: 18),
+                        : const Icon(Icons.check_rounded, size: 18),
                     label: const Text('Aprovar', softWrap: false),
                   ),
                 ),
-                const SizedBox(width: 8),
+                const SizedBox(width: 10),
                 Expanded(
                   child: OutlinedButton.icon(
                     onPressed: isProcessing ? null : onReject,
                     style: OutlinedButton.styleFrom(
-                      foregroundColor: const Color(0xFFDC2626),
-                      side: const BorderSide(color: Color(0xFFDC2626)),
-                      minimumSize: const Size(0, 42),
+                      foregroundColor: PhantomColors.negative,
+                      side: BorderSide(
+                        color: PhantomColors.negative.withValues(alpha: 0.65),
+                      ),
+                      minimumSize: const Size(0, 44),
                     ),
-                    icon: const Icon(Icons.close, size: 18),
+                    icon: const Icon(Icons.close_rounded, size: 18),
                     label: const Text('Rejeitar', softWrap: false),
                   ),
                 ),
@@ -159,64 +181,85 @@ class HistorySignalCard extends StatelessWidget {
     return Card(
       margin: EdgeInsets.zero,
       color: isHold
-          ? theme.colorScheme.surfaceContainerLow
-          : theme.colorScheme.surface,
+          ? PhantomColors.surface.withValues(alpha: 0.72)
+          : PhantomColors.surface,
       child: Padding(
-        padding: const EdgeInsets.all(12),
+        padding: const EdgeInsets.all(14),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Wrap(
-              spacing: 6,
-              runSpacing: 6,
-              crossAxisAlignment: WrapCrossAlignment.center,
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(
-                  signal.symbol,
-                  style: theme.textTheme.titleSmall?.copyWith(
-                    fontWeight: FontWeight.w700,
+                TokenAvatar(symbol: signal.symbol, size: 32),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      Text(
+                        signal.symbol,
+                        style: theme.textTheme.titleSmall?.copyWith(
+                          fontWeight: isHold ? FontWeight.w600 : FontWeight.w800,
+                          color: isHold
+                              ? PhantomColors.textSecondary
+                              : PhantomColors.textPrimary,
+                        ),
+                      ),
+                      StatusBadge(
+                        label: isHold ? 'HOLD · Informativo' : signal.action,
+                        color: actionColor,
+                      ),
+                      if (!isHold)
+                        StatusBadge(label: signal.status, color: statusColor),
+                      if (signal.timeframe != null)
+                        StatusBadge(
+                          label: signal.timeframe!,
+                          color: PhantomColors.accent,
+                        ),
+                    ],
                   ),
                 ),
-                StatusBadge(
-                  label: isHold ? 'HOLD · Informativo' : signal.action,
-                  color: actionColor,
-                ),
-                if (!isHold)
-                  StatusBadge(label: signal.status, color: statusColor),
-                if (signal.timeframe != null)
-                  StatusBadge(
-                    label: signal.timeframe!,
-                    color: theme.colorScheme.secondary,
-                  ),
               ],
             ),
             const SizedBox(height: 8),
             Text(
               'Confiança: ${formatPercent(signal.confidence, decimals: 0)} · ${formatShortDateTime(signal.createdAt)}',
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: theme.colorScheme.onSurfaceVariant,
+              style: tabularStyle(
+                theme.textTheme.bodySmall,
+                color: PhantomColors.textSecondary,
               ),
             ),
             if (!isHold) ...[
-              const SizedBox(height: 8),
+              const SizedBox(height: 10),
               _SignalMetricsGrid(signal: signal),
             ],
             const SizedBox(height: 8),
-            Text(signal.reasoning, style: theme.textTheme.bodySmall),
+            Text(
+              signal.reasoning,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: isHold
+                    ? PhantomColors.textSecondary
+                    : PhantomColors.textPrimary,
+                height: 1.38,
+              ),
+            ),
             if (signal.rejectionReason != null &&
                 signal.rejectionReason!.trim().isNotEmpty) ...[
               const SizedBox(height: 8),
               Container(
                 width: double.infinity,
-                padding: const EdgeInsets.all(8),
+                padding: const EdgeInsets.all(10),
                 decoration: BoxDecoration(
-                  color: const Color(0xFFDC2626).withValues(alpha: 0.08),
-                  borderRadius: BorderRadius.circular(6),
+                  color: PhantomColors.negative.withValues(alpha: 0.12),
+                  borderRadius: BorderRadius.circular(12),
                 ),
                 child: Text(
                   'Motivo: ${signal.rejectionReason}',
                   style: theme.textTheme.bodySmall?.copyWith(
-                    color: const Color(0xFFDC2626),
+                    color: PhantomColors.negative,
                   ),
                 ),
               ),
@@ -262,7 +305,7 @@ class _SignalMetricsGrid extends StatelessWidget {
             ),
           ],
         ),
-        const SizedBox(height: 6),
+        const SizedBox(height: 8),
         Row(
           children: [
             Expanded(
@@ -289,10 +332,10 @@ class _KVCell extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
       decoration: BoxDecoration(
-        color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.45),
-        borderRadius: BorderRadius.circular(6),
+        color: PhantomColors.surfaceElevated,
+        borderRadius: BorderRadius.circular(12),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -300,7 +343,7 @@ class _KVCell extends StatelessWidget {
           Text(
             label,
             style: theme.textTheme.labelSmall?.copyWith(
-              color: theme.colorScheme.onSurfaceVariant,
+              color: PhantomColors.textSecondary,
             ),
           ),
           const SizedBox(height: 2),
@@ -310,8 +353,10 @@ class _KVCell extends StatelessWidget {
             child: Text(
               value,
               maxLines: 1,
-              style: theme.textTheme.bodySmall?.copyWith(
+              style: tabularStyle(
+                theme.textTheme.bodySmall,
                 fontWeight: FontWeight.w700,
+                color: PhantomColors.textPrimary,
               ),
             ),
           ),

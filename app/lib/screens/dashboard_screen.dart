@@ -1,71 +1,137 @@
 import 'package:flutter/material.dart';
 
 import '../core/formatters.dart';
+import '../core/theme/phantom_theme.dart';
+import '../models/portfolio_summary.dart';
 import '../state/app_controller.dart';
-import '../widgets/metric_card.dart';
 import '../widgets/state_views.dart';
 import '../widgets/status_badge.dart';
+import '../widgets/token_avatar.dart';
 
 class DashboardScreen extends StatelessWidget {
   const DashboardScreen({
     super.key,
     required this.controller,
     required this.onOpenSettings,
+    this.onOpenPortfolio,
   });
 
   final AppController controller;
   final VoidCallback onOpenSettings;
+  final VoidCallback? onOpenPortfolio;
 
   Future<void> _confirmKillSwitch(
     BuildContext context, {
     required bool targetEnabled,
   }) async {
     final reasonController = TextEditingController();
-    final confirmed = await showDialog<bool>(
+    final confirmed = await showModalBottomSheet<bool>(
       context: context,
-      builder: (dialogContext) {
-        return AlertDialog(
-          title: Text(
-            targetEnabled
-                ? 'Ativar Kill Switch?'
-                : 'Desativar Kill Switch?',
-          ),
-          content: Column(
+      isScrollControlled: true,
+      builder: (sheetContext) {
+        final bottomInset = MediaQuery.of(sheetContext).viewInsets.bottom;
+        return Padding(
+          padding: EdgeInsets.fromLTRB(20, 12, 20, 20 + bottomInset),
+          child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
+              Center(
+                child: Container(
+                  width: 36,
+                  height: 4,
+                  margin: const EdgeInsets.only(bottom: 16),
+                  decoration: BoxDecoration(
+                    color: Colors.white.withValues(alpha: 0.18),
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                ),
+              ),
+              Row(
+                children: [
+                  Container(
+                    width: 40,
+                    height: 40,
+                    decoration: BoxDecoration(
+                      color: (targetEnabled
+                              ? PhantomColors.negative
+                              : PhantomColors.positive)
+                          .withValues(alpha: 0.16),
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Icon(
+                      targetEnabled
+                          ? Icons.gpp_bad_rounded
+                          : Icons.play_arrow_rounded,
+                      color: targetEnabled
+                          ? PhantomColors.negative
+                          : PhantomColors.positive,
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Text(
+                      targetEnabled
+                          ? 'Ativar Kill Switch?'
+                          : 'Desativar Kill Switch?',
+                      style: Theme.of(sheetContext).textTheme.titleMedium?.copyWith(
+                            fontWeight: FontWeight.w800,
+                            color: PhantomColors.textPrimary,
+                          ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
               Text(
                 targetEnabled
                     ? 'Isto bloqueia imediatamente todas as novas ordens de compra (BUY). Posições abertas ainda podem ser fechadas manualmente.'
                     : 'Isto volta a permitir novas ordens de compra validadas pelo motor de risco.',
+                style: Theme.of(sheetContext).textTheme.bodySmall?.copyWith(
+                      color: PhantomColors.textSecondary,
+                      height: 1.4,
+                    ),
               ),
-              const SizedBox(height: 12),
+              const SizedBox(height: 14),
               TextField(
                 controller: reasonController,
                 decoration: const InputDecoration(
                   labelText: 'Motivo (opcional)',
-                  border: OutlineInputBorder(),
                   isDense: true,
                 ),
               ),
+              const SizedBox(height: 18),
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton(
+                      onPressed: () => Navigator.of(sheetContext).pop(false),
+                      style: OutlinedButton.styleFrom(
+                        minimumSize: const Size(0, 46),
+                      ),
+                      child: const Text('Cancelar'),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: FilledButton(
+                      onPressed: () => Navigator.of(sheetContext).pop(true),
+                      style: FilledButton.styleFrom(
+                        backgroundColor: targetEnabled
+                            ? PhantomColors.negative
+                            : PhantomColors.accent,
+                        foregroundColor: targetEnabled
+                            ? Colors.white
+                            : PhantomColors.background,
+                        minimumSize: const Size(0, 46),
+                      ),
+                      child: Text(targetEnabled ? 'Ativar' : 'Desativar'),
+                    ),
+                  ),
+                ],
+              ),
             ],
           ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(dialogContext).pop(false),
-              child: const Text('Cancelar'),
-            ),
-            FilledButton(
-              style: FilledButton.styleFrom(
-                backgroundColor: targetEnabled
-                    ? const Color(0xFFDC2626)
-                    : const Color(0xFF16A34A),
-                foregroundColor: Colors.white,
-              ),
-              onPressed: () => Navigator.of(dialogContext).pop(true),
-              child: Text(targetEnabled ? 'Ativar' : 'Desativar'),
-            ),
-          ],
         );
       },
     );
@@ -87,7 +153,7 @@ class DashboardScreen extends StatelessWidget {
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(feedback.message),
-        backgroundColor: feedback.success ? null : const Color(0xFFDC2626),
+        backgroundColor: feedback.success ? null : PhantomColors.negative,
       ),
     );
   }
@@ -100,7 +166,7 @@ class DashboardScreen extends StatelessWidget {
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(feedback.message),
-        backgroundColor: feedback.success ? null : const Color(0xFFDC2626),
+        backgroundColor: feedback.success ? null : PhantomColors.negative,
       ),
     );
   }
@@ -113,9 +179,32 @@ class DashboardScreen extends StatelessWidget {
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(feedback.message),
-        backgroundColor: feedback.success ? null : const Color(0xFFDC2626),
+        backgroundColor: feedback.success ? null : PhantomColors.negative,
       ),
     );
+  }
+
+  double _computeDrawdownRatio(String? currentRaw, String? limitRaw) {
+    final current = double.tryParse(currentRaw ?? '') ?? 0.0;
+    final limit = double.tryParse(limitRaw ?? '') ?? 0.03;
+    if (limit <= 0) {
+      return 0.0;
+    }
+    return (current / limit).clamp(0.0, 1.0);
+  }
+
+  String _formatPnlPct(BalanceData? balance) {
+    if (balance == null) {
+      return '0.00%';
+    }
+    final unrealized = double.tryParse(balance.unrealizedPnlQuote);
+    final initial = double.tryParse(balance.initialBalanceQuote);
+    if (unrealized == null || initial == null || initial <= 0) {
+      return '0.00%';
+    }
+    final pct = (unrealized / initial) * 100.0;
+    final sign = pct > 0 ? '+' : '';
+    return '$sign${pct.toStringAsFixed(2)}%';
   }
 
   @override
@@ -124,66 +213,175 @@ class DashboardScreen extends StatelessWidget {
       listenable: controller,
       builder: (context, _) {
         if (controller.isInitializing && controller.portfolio == null) {
-          return const LoadingView(message: 'A ligar ao backend...');
+          return const SafeArea(
+            bottom: false,
+            child: LoadingView(message: 'A ligar ao backend...'),
+          );
         }
 
         final theme = Theme.of(context);
         final health = controller.health;
         final config = controller.botConfig;
+        final riskConfig = config?.riskConfig;
         final balance = controller.portfolio?.balance;
+        final openPositions =
+            controller.portfolio?.openPositions ?? const <OpenPositionItem>[];
         final killSwitchActive =
             config?.killSwitch ?? health?.killSwitch ?? false;
         final tradingMode =
             config?.tradingMode ?? health?.tradingMode ?? 'PAPER';
         final executionMode =
-            config?.riskConfig.executionMode ??
-            health?.executionMode ??
-            'COPILOT';
+            riskConfig?.executionMode ?? health?.executionMode ?? 'COPILOT';
         final universeMode =
-            config?.riskConfig.universeMode ??
-            health?.universeMode ??
-            'WHITELIST';
-        final unrealizedRaw = balance?.unrealizedPnlQuote;
-        final unrealizedColor = isNegativeDecimal(unrealizedRaw)
-            ? const Color(0xFFDC2626)
-            : isPositiveDecimal(unrealizedRaw)
-                ? const Color(0xFF16A34A)
-                : null;
+            riskConfig?.universeMode ?? health?.universeMode ?? 'WHITELIST';
+        final isAutonomous = executionMode == 'AUTONOMOUS';
+        final isConnected =
+            health?.isHealthy == true && controller.errorMessage == null;
 
-        return RefreshIndicator(
-          onRefresh: controller.refreshAll,
-          child: ListView(
-            padding: const EdgeInsets.all(16),
-            children: [
-              if (controller.updateCheck?.hasUpdate == true &&
-                  controller.updateCheck?.latestRelease != null) ...[
-                Card(
-                  margin: EdgeInsets.zero,
-                  color: const Color(0xFF16A34A).withValues(alpha: 0.12),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(12),
-                    side: BorderSide(
-                      color: const Color(0xFF16A34A).withValues(alpha: 0.5),
+        final unrealizedRaw = balance?.unrealizedPnlQuote;
+        final isNegPnl = isNegativeDecimal(unrealizedRaw);
+        final isPosPnl = isPositiveDecimal(unrealizedRaw);
+        final pnlColor = isNegPnl
+            ? PhantomColors.negative
+            : isPosPnl
+                ? PhantomColors.positive
+                : PhantomColors.textSecondary;
+
+        final drawdownRatio = _computeDrawdownRatio(
+          balance?.dailyDrawdownPct,
+          riskConfig?.maxDailyDrawdownPct,
+        );
+        final drawdownBarColor = drawdownRatio >= 0.8
+            ? PhantomColors.negative
+            : drawdownRatio >= 0.5
+                ? PhantomColors.warning
+                : PhantomColors.accent;
+
+        return SafeArea(
+          bottom: false,
+          child: RefreshIndicator(
+            color: PhantomColors.accent,
+            backgroundColor: PhantomColors.surfaceElevated,
+            onRefresh: controller.refreshAll,
+            child: ListView(
+              physics: const AlwaysScrollableScrollPhysics(),
+              padding: const EdgeInsets.fromLTRB(
+                16,
+                12,
+                16,
+                kFloatingNavBottomPadding,
+              ),
+              children: [
+                // 1. Compact Phantom Top Bar
+                Row(
+                  children: [
+                    ClipOval(
+                      child: SizedBox(
+                        width: 32,
+                        height: 32,
+                        child: Image.asset(
+                          'assets/icon/caia_icon.png',
+                          fit: BoxFit.cover,
+                          errorBuilder: (_, _, _) => Container(
+                            color: PhantomColors.accentStrong,
+                            alignment: Alignment.center,
+                            child: const Icon(
+                              Icons.smart_toy_rounded,
+                              size: 18,
+                              color: Colors.white,
+                            ),
+                          ),
+                        ),
+                      ),
                     ),
-                  ),
-                  child: Padding(
-                    padding: const EdgeInsets.all(12),
+                    const SizedBox(width: 10),
+                    const Text(
+                      'CAIA',
+                      style: TextStyle(
+                        fontSize: 18,
+                        fontWeight: FontWeight.w800,
+                        color: PhantomColors.textPrimary,
+                        letterSpacing: -0.2,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Container(
+                      key: const Key('connection_status_dot'),
+                      width: 8,
+                      height: 8,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: isConnected
+                            ? PhantomColors.positive
+                            : PhantomColors.negative,
+                        boxShadow: [
+                          BoxShadow(
+                            color: (isConnected
+                                    ? PhantomColors.positive
+                                    : PhantomColors.negative)
+                                .withValues(alpha: 0.6),
+                            blurRadius: 6,
+                          ),
+                        ],
+                      ),
+                    ),
+                    const Spacer(),
+                    Flexible(
+                      child: Wrap(
+                        spacing: 6,
+                        runSpacing: 4,
+                        alignment: WrapAlignment.end,
+                        children: [
+                          StatusBadge(
+                            label: isAutonomous ? 'AUTÓNOMO' : 'COPILOTO',
+                            color: isAutonomous
+                                ? PhantomColors.warning
+                                : PhantomColors.accent,
+                          ),
+                          StatusBadge(
+                            label: tradingMode,
+                            color: tradingMode == 'PAPER'
+                                ? PhantomColors.accentStrong
+                                : PhantomColors.warning,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+
+                if (controller.updateCheck?.hasUpdate == true &&
+                    controller.updateCheck?.latestRelease != null) ...[
+                  const SizedBox(height: 14),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 10,
+                    ),
+                    decoration: BoxDecoration(
+                      color: PhantomColors.positive.withValues(alpha: 0.12),
+                      borderRadius: BorderRadius.circular(16),
+                      border: Border.all(
+                        color: PhantomColors.positive.withValues(alpha: 0.35),
+                      ),
+                    ),
                     child: Row(
                       children: [
                         const Icon(
                           Icons.system_update_outlined,
-                          color: Color(0xFF16A34A),
+                          size: 18,
+                          color: PhantomColors.positive,
                         ),
-                        const SizedBox(width: 10),
+                        const SizedBox(width: 8),
                         Expanded(
                           child: Text(
                             'Atualização ${controller.updateCheck!.latestRelease!.tagName} disponível.',
                             style: theme.textTheme.bodySmall?.copyWith(
                               fontWeight: FontWeight.w700,
+                              color: PhantomColors.textPrimary,
                             ),
                           ),
                         ),
-                        const SizedBox(width: 8),
                         TextButton(
                           onPressed: onOpenSettings,
                           child: const Text('Atualizar', softWrap: false),
@@ -191,382 +389,612 @@ class DashboardScreen extends StatelessWidget {
                       ],
                     ),
                   ),
-                ),
-                const SizedBox(height: 12),
-              ],
-              if (!controller.isConfigured) ...[
-                EmptyStateView(
-                  icon: Icons.vpn_key_outlined,
-                  title: 'API Token não configurado',
-                  subtitle:
-                      'Configura a Base URL (${controller.connection.baseUrl}) e o Bearer Token nas Definições.',
-                ),
-                const SizedBox(height: 12),
-                FilledButton.icon(
-                  onPressed: onOpenSettings,
-                  icon: const Icon(Icons.settings),
-                  label: const Text('Abrir Definições'),
-                ),
-                const SizedBox(height: 16),
-              ] else if (controller.errorMessage != null) ...[
-                ErrorRetryView(
-                  message: controller.errorMessage!,
-                  onRetry: controller.refreshAll,
-                  onOpenSettings: controller.isAuthError ? onOpenSettings : null,
-                ),
-                const SizedBox(height: 16),
-              ],
+                ],
 
-              // Connection & Mode Status Card
-              Card(
-                margin: EdgeInsets.zero,
-                child: Padding(
-                  padding: const EdgeInsets.all(14),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        children: [
-                          Icon(
-                            health?.isHealthy == true
-                                ? Icons.cloud_done_outlined
-                                : Icons.cloud_off_outlined,
-                            size: 18,
-                            color: health?.isHealthy == true
-                                ? const Color(0xFF16A34A)
-                                : theme.colorScheme.onSurfaceVariant,
-                          ),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: Text(
-                              health?.isHealthy == true
-                                  ? 'Backend ligado (${health!.exchangeId.toUpperCase()})'
-                                  : 'Estado do Backend',
-                              style: theme.textTheme.titleSmall?.copyWith(
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 10),
-                      Wrap(
-                        spacing: 6,
-                        runSpacing: 6,
-                        children: [
-                          StatusBadge(
-                            label: tradingMode,
-                            color: tradingMode == 'PAPER'
-                                ? const Color(0xFF2563EB)
-                                : const Color(0xFFD97706),
-                          ),
-                          StatusBadge(
-                            label: config?.marketType ??
-                                health?.marketType ??
-                                'SPOT',
-                            color: const Color(0xFF0D9488),
-                          ),
-                          StatusBadge(
-                            label: executionMode,
-                            color: executionMode == 'AUTONOMOUS'
-                                ? const Color(0xFFEA580C)
-                                : const Color(0xFF7C3AED),
-                          ),
-                          StatusBadge(
-                            label: universeMode == 'DYNAMIC_SCANNER'
-                                ? 'SCANNER'
-                                : 'WHITELIST',
-                            color: const Color(0xFF0284C7),
-                          ),
-                          StatusBadge(
-                            label: killSwitchActive
-                                ? 'KILL SWITCH ON'
-                                : 'KILL SWITCH OFF',
-                            color: killSwitchActive
-                                ? const Color(0xFFDC2626)
-                                : const Color(0xFF16A34A),
-                            icon: killSwitchActive
-                                ? Icons.gpp_bad_outlined
-                                : Icons.verified_user_outlined,
-                          ),
-                        ],
-                      ),
-                    ],
+                if (!controller.isConfigured) ...[
+                  const SizedBox(height: 16),
+                  EmptyStateView(
+                    icon: Icons.vpn_key_outlined,
+                    title: 'API Token não configurado',
+                    subtitle:
+                        'Configura a Base URL (${controller.connection.baseUrl}) e o Bearer Token nas Definições.',
                   ),
-                ),
-              ),
-              const SizedBox(height: 12),
-
-              // 2x2 Portfolio Metrics
-              Row(
-                children: [
-                  Expanded(
-                    child: MetricCard(
-                      label: 'Equity Total',
-                      value: formatUsdt(balance?.totalEquityQuote),
-                      subtitle:
-                          'Inicial: ${formatUsdt(balance?.initialBalanceQuote)}',
-                    ),
+                  const SizedBox(height: 12),
+                  FilledButton.icon(
+                    onPressed: onOpenSettings,
+                    icon: const Icon(Icons.tune_rounded),
+                    label: const Text('Abrir Definições'),
                   ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: MetricCard(
-                      label: 'Saldo Livre USDT',
-                      value: formatUsdt(balance?.availableQuoteBalance),
-                      subtitle:
-                          'Alocado: ${formatUsdt(balance?.allocatedQuoteValue)}',
-                    ),
+                ] else if (controller.errorMessage != null) ...[
+                  const SizedBox(height: 14),
+                  ErrorRetryView(
+                    message: controller.errorMessage!,
+                    onRetry: controller.refreshAll,
+                    onOpenSettings: controller.isAuthError ? onOpenSettings : null,
                   ),
                 ],
-              ),
-              const SizedBox(height: 10),
-              Row(
-                children: [
-                  Expanded(
-                    child: MetricCard(
-                      label: 'PnL Não Realizado',
-                      value: formatSignedUsdt(unrealizedRaw),
-                      valueColor: unrealizedColor,
-                      subtitle:
-                          'Realizado: ${formatSignedUsdt(balance?.realizedPnlQuote)}',
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: MetricCard(
-                      label: 'Drawdown Diário',
-                      value: formatPercent(balance?.dailyDrawdownPct),
-                      valueColor: isPositiveDecimal(balance?.dailyDrawdownPct)
-                          ? const Color(0xFFD97706)
-                          : null,
-                      subtitle:
-                          'Limite: ${formatPercent(config?.riskConfig.maxDailyDrawdownPct)}',
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 14),
 
-              // Prominent Kill Switch Card
-              Card(
-                margin: EdgeInsets.zero,
-                color: killSwitchActive
-                    ? const Color(0xFFDC2626).withValues(alpha: 0.10)
-                    : null,
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(12),
-                  side: BorderSide(
-                    color: killSwitchActive
-                        ? const Color(0xFFDC2626)
-                        : theme.colorScheme.outlineVariant,
-                    width: killSwitchActive ? 1.5 : 1,
-                  ),
-                ),
-                child: Padding(
-                  padding: const EdgeInsets.all(14),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        children: [
-                          Icon(
-                            Icons.power_settings_new,
-                            color: killSwitchActive
-                                ? const Color(0xFFDC2626)
-                                : theme.colorScheme.primary,
-                          ),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: Text(
-                              'Kill Switch de Emergência',
-                              style: theme.textTheme.titleSmall?.copyWith(
-                                fontWeight: FontWeight.w800,
-                              ),
-                            ),
-                          ),
-                        ],
+                // 2. Hero Balance Block
+                const SizedBox(height: 22),
+                Column(
+                  children: [
+                    const Text(
+                      'Equity Total',
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w500,
+                        color: PhantomColors.textSecondary,
                       ),
-                      const SizedBox(height: 6),
-                      Text(
-                        killSwitchActive
-                            ? 'Ativo${config?.killSwitchReason != null ? ': ${config!.killSwitchReason}' : '.'}'
-                            : 'Desativado — o motor de risco permite sinais dentro dos limites.',
-                        style: theme.textTheme.bodySmall,
-                      ),
-                      const SizedBox(height: 10),
-                      SizedBox(
-                        width: double.infinity,
-                        child: FilledButton.icon(
-                          key: const Key('kill_switch_action_button'),
-                          onPressed: !controller.isConfigured ||
-                                  controller.isTogglingKillSwitch
-                              ? null
-                              : () => _confirmKillSwitch(
-                                    context,
-                                    targetEnabled: !killSwitchActive,
-                                  ),
-                          style: FilledButton.styleFrom(
-                            backgroundColor: killSwitchActive
-                                ? const Color(0xFF16A34A)
-                                : const Color(0xFFDC2626),
-                            foregroundColor: Colors.white,
-                            minimumSize: const Size(0, 44),
-                          ),
-                          icon: controller.isTogglingKillSwitch
-                              ? const SizedBox(
-                                  width: 16,
-                                  height: 16,
-                                  child: CircularProgressIndicator(
-                                    strokeWidth: 2,
-                                    color: Colors.white,
-                                  ),
-                                )
-                              : Icon(
-                                  killSwitchActive
-                                      ? Icons.play_arrow
-                                      : Icons.stop_circle_outlined,
-                                ),
-                          label: Text(
-                            killSwitchActive
-                                ? 'Desativar Kill Switch'
-                                : 'Ativar Kill Switch',
-                          ),
+                    ),
+                    const SizedBox(height: 6),
+                    FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text(
+                        formatUsdt(balance?.totalEquityQuote),
+                        maxLines: 1,
+                        style: tabularStyle(
+                          theme.textTheme.headlineLarge,
+                          fontSize: 34,
+                          fontWeight: FontWeight.w800,
+                          color: PhantomColors.textPrimary,
                         ),
                       ),
-                    ],
-                  ),
-                ),
-              ),
-              const SizedBox(height: 14),
-
-              // Local Controlled Actions
-              Card(
-                margin: EdgeInsets.zero,
-                child: Padding(
-                  padding: const EdgeInsets.all(14),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        'Controlo Manual (Paper)',
-                        style: theme.textTheme.titleSmall?.copyWith(
+                    ),
+                    const SizedBox(height: 10),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 5,
+                      ),
+                      decoration: BoxDecoration(
+                        color: (isNegPnl || isPosPnl)
+                            ? pnlColor.withValues(alpha: 0.14)
+                            : PhantomColors.surfaceElevated,
+                        borderRadius: BorderRadius.circular(999),
+                        border: Border.all(
+                          color: (isNegPnl || isPosPnl)
+                              ? pnlColor.withValues(alpha: 0.30)
+                              : PhantomColors.subtleBorder,
+                        ),
+                      ),
+                      child: Text(
+                        '${formatSignedUsdt(unrealizedRaw)} (${_formatPnlPct(balance)})',
+                        style: tabularStyle(
+                          theme.textTheme.labelMedium,
+                          fontSize: 12.5,
                           fontWeight: FontWeight.w700,
+                          color: pnlColor,
                         ),
                       ),
-                      const SizedBox(height: 4),
-                      Text(
-                        'Executa manualmente o monitor SL/TP ou um ciclo de análise AI.',
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                    const SizedBox(height: 10),
+                    Wrap(
+                      alignment: WrapAlignment.center,
+                      spacing: 10,
+                      runSpacing: 4,
+                      children: [
+                        Text(
+                          'Livre: ${formatUsdt(balance?.availableQuoteBalance)}',
+                          style: tabularStyle(
+                            theme.textTheme.bodySmall,
+                            fontSize: 12.5,
+                            color: PhantomColors.textSecondary,
+                          ),
                         ),
+                        const Text(
+                          '·',
+                          style: TextStyle(color: PhantomColors.textSecondary),
+                        ),
+                        Text(
+                          'Alocado: ${formatUsdt(balance?.allocatedQuoteValue)}',
+                          style: tabularStyle(
+                            theme.textTheme.bodySmall,
+                            fontSize: 12.5,
+                            color: PhantomColors.textSecondary,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+
+                // 3. Quick Actions Row
+                const SizedBox(height: 24),
+                Row(
+                  children: [
+                    Expanded(
+                      child: _QuickActionSquircle(
+                        key: const Key('run_agent_cycle_button'),
+                        label: 'Ciclo AI',
+                        icon: Icons.auto_awesome_rounded,
+                        isLoading: controller.isRunningAgentCycle ||
+                            controller.isCycleRunning,
+                        backgroundColor:
+                            PhantomColors.accent.withValues(alpha: 0.16),
+                        borderColor:
+                            PhantomColors.accent.withValues(alpha: 0.35),
+                        iconColor: PhantomColors.accent,
+                        labelColor: PhantomColors.textPrimary,
+                        onTap: !controller.isConfigured ||
+                                controller.isRunningAgentCycle ||
+                                controller.isCycleRunning
+                            ? null
+                            : () => _runAgentCycle(context),
                       ),
-                      const SizedBox(height: 10),
-                      if (controller.isCycleRunning) ...[
-                        Container(
-                          key: const Key('cycle_running_indicator'),
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 8,
-                          ),
-                          decoration: BoxDecoration(
-                            color: theme.colorScheme.primaryContainer
-                                .withValues(alpha: 0.45),
-                            borderRadius: BorderRadius.circular(8),
-                          ),
-                          child: Row(
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: _QuickActionSquircle(
+                        key: const Key('run_monitor_button'),
+                        label: 'Monitor',
+                        icon: Icons.radar_rounded,
+                        isLoading: controller.isRunningMonitor,
+                        backgroundColor: PhantomColors.surfaceElevated,
+                        borderColor: PhantomColors.subtleBorder,
+                        iconColor: PhantomColors.textPrimary,
+                        labelColor: PhantomColors.textPrimary,
+                        onTap: !controller.isConfigured ||
+                                controller.isRunningMonitor
+                            ? null
+                            : () => _runMonitor(context),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: _QuickActionSquircle(
+                        key: const Key('kill_switch_action_button'),
+                        label: 'Kill Switch',
+                        icon: killSwitchActive
+                            ? Icons.gpp_bad_rounded
+                            : Icons.power_settings_new_rounded,
+                        isLoading: controller.isTogglingKillSwitch,
+                        backgroundColor: killSwitchActive
+                            ? PhantomColors.negative
+                            : PhantomColors.surfaceElevated,
+                        borderColor: killSwitchActive
+                            ? PhantomColors.negative
+                            : PhantomColors.subtleBorder,
+                        iconColor: killSwitchActive
+                            ? Colors.white
+                            : PhantomColors.textPrimary,
+                        labelColor: killSwitchActive
+                            ? PhantomColors.negative
+                            : PhantomColors.textPrimary,
+                        onTap: !controller.isConfigured ||
+                                controller.isTogglingKillSwitch
+                            ? null
+                            : () => _confirmKillSwitch(
+                                  context,
+                                  targetEnabled: !killSwitchActive,
+                                ),
+                      ),
+                    ),
+                  ],
+                ),
+
+                // 4. Contextual Banners (ONLY when needed)
+                if (killSwitchActive) ...[
+                  const SizedBox(height: 16),
+                  Container(
+                    key: const Key('kill_switch_banner'),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 12,
+                    ),
+                    decoration: BoxDecoration(
+                      color: PhantomColors.negative.withValues(alpha: 0.14),
+                      borderRadius: BorderRadius.circular(16),
+                      border: Border.all(
+                        color: PhantomColors.negative.withValues(alpha: 0.40),
+                      ),
+                    ),
+                    child: Row(
+                      children: [
+                        const Icon(
+                          Icons.gpp_bad_rounded,
+                          size: 20,
+                          color: PhantomColors.negative,
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              const SizedBox(
-                                width: 14,
-                                height: 14,
-                                child: CircularProgressIndicator(strokeWidth: 2),
+                              const Text(
+                                'Kill Switch Ativo',
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w800,
+                                  color: PhantomColors.negative,
+                                ),
                               ),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                child: Text(
-                                  'Análise AI em curso em segundo plano...',
-                                  style: theme.textTheme.bodySmall?.copyWith(
-                                    fontWeight: FontWeight.w600,
-                                  ),
+                              const SizedBox(height: 2),
+                              Text(
+                                config?.killSwitchReason != null &&
+                                        config!.killSwitchReason!
+                                            .trim()
+                                            .isNotEmpty
+                                    ? 'Novas compras bloqueadas: ${config.killSwitchReason}'
+                                    : 'Novas compras bloqueadas. Toca em Kill Switch para retomar.',
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  color: PhantomColors.textPrimary,
                                 ),
                               ),
                             ],
                           ),
                         ),
-                        const SizedBox(height: 10),
                       ],
-                      Row(
-                        children: [
-                          Expanded(
-                            child: OutlinedButton.icon(
-                              key: const Key('run_monitor_button'),
-                              onPressed: !controller.isConfigured ||
-                                      controller.isRunningMonitor
-                                  ? null
-                                  : () => _runMonitor(context),
-                              style: OutlinedButton.styleFrom(
-                                minimumSize: const Size(0, 42),
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 10,
-                                ),
-                              ),
-                              icon: controller.isRunningMonitor
-                                  ? const SizedBox(
-                                      width: 14,
-                                      height: 14,
-                                      child: CircularProgressIndicator(
-                                        strokeWidth: 2,
-                                      ),
-                                    )
-                                  : const Icon(Icons.monitor_heart_outlined,
-                                      size: 18),
-                              label: const Text(
-                                'Monitor',
-                                softWrap: false,
-                              ),
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: FilledButton.tonalIcon(
-                              key: const Key('run_agent_cycle_button'),
-                              onPressed: !controller.isConfigured ||
-                                      controller.isRunningAgentCycle ||
-                                      controller.isCycleRunning
-                                  ? null
-                                  : () => _runAgentCycle(context),
-                              style: FilledButton.styleFrom(
-                                minimumSize: const Size(0, 42),
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 10,
-                                ),
-                              ),
-                              icon: controller.isRunningAgentCycle ||
-                                      controller.isCycleRunning
-                                  ? const SizedBox(
-                                      width: 14,
-                                      height: 14,
-                                      child: CircularProgressIndicator(
-                                        strokeWidth: 2,
-                                      ),
-                                    )
-                                  : const Icon(Icons.smart_toy_outlined,
-                                      size: 18),
-                              label: const Text(
-                                'Ciclo AI',
-                                softWrap: false,
-                              ),
-                            ),
-                          ),
-                        ],
+                    ),
+                  ),
+                ],
+                if (controller.isCycleRunning) ...[
+                  const SizedBox(height: 14),
+                  Container(
+                    key: const Key('cycle_running_indicator'),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 11,
+                    ),
+                    decoration: BoxDecoration(
+                      color: PhantomColors.accent.withValues(alpha: 0.14),
+                      borderRadius: BorderRadius.circular(16),
+                      border: Border.all(
+                        color: PhantomColors.accent.withValues(alpha: 0.35),
                       ),
+                    ),
+                    child: const Row(
+                      children: [
+                        SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: PhantomColors.accent,
+                          ),
+                        ),
+                        SizedBox(width: 10),
+                        Expanded(
+                          child: Text(
+                            'Análise AI em curso em segundo plano...',
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w600,
+                              color: PhantomColors.textPrimary,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+
+                // 5. Daily Risk Card
+                const SizedBox(height: 20),
+                Card(
+                  child: Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            const Expanded(
+                              child: Text(
+                                'Risco Diário',
+                                style: TextStyle(
+                                  fontSize: 14,
+                                  fontWeight: FontWeight.w700,
+                                  color: PhantomColors.textPrimary,
+                                ),
+                              ),
+                            ),
+                            Text(
+                              '${formatPercent(balance?.dailyDrawdownPct)} / ${formatPercent(riskConfig?.maxDailyDrawdownPct)}',
+                              style: tabularStyle(
+                                theme.textTheme.bodySmall,
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w700,
+                                color: drawdownBarColor,
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 10),
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(999),
+                          child: LinearProgressIndicator(
+                            value: drawdownRatio,
+                            minHeight: 6,
+                            backgroundColor: PhantomColors.surfaceElevated,
+                            color: drawdownBarColor,
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        Wrap(
+                          spacing: 12,
+                          runSpacing: 6,
+                          children: [
+                            _RiskMetaChip(
+                              label: 'Posições',
+                              value:
+                                  '${openPositions.length}/${riskConfig?.maxOpenPositions ?? 3}',
+                            ),
+                            _RiskMetaChip(
+                              label: 'Universo',
+                              value: universeMode == 'DYNAMIC_SCANNER'
+                                  ? 'SCANNER'
+                                  : 'WHITELIST',
+                            ),
+                            _RiskMetaChip(
+                              label: 'PnL Dia',
+                              value: formatSignedUsdt(balance?.dailyPnlQuote),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+
+                // 6. Phantom Token-List Style Open Positions Preview
+                if (openPositions.isNotEmpty) ...[
+                  const SizedBox(height: 20),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          'Posições Abertas (${openPositions.length})',
+                          style: const TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w700,
+                            color: PhantomColors.textPrimary,
+                          ),
+                        ),
+                      ),
+                      if (onOpenPortfolio != null)
+                        GestureDetector(
+                          key: const Key('dashboard_see_all_positions'),
+                          onTap: onOpenPortfolio,
+                          child: const Text(
+                            'Ver tudo',
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                              color: PhantomColors.accent,
+                            ),
+                          ),
+                        ),
                     ],
                   ),
+                  const SizedBox(height: 10),
+                  Card(
+                    child: Column(
+                      children: [
+                        for (var i = 0; i < openPositions.length; i++) ...[
+                          if (i > 0)
+                            const Divider(
+                              height: 1,
+                              indent: 62,
+                              color: PhantomColors.subtleBorder,
+                            ),
+                          _DashboardPositionTile(
+                            key: Key('dashboard_position_${openPositions[i].symbol}'),
+                            position: openPositions[i],
+                            onTap: onOpenPortfolio,
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _QuickActionSquircle extends StatelessWidget {
+  const _QuickActionSquircle({
+    super.key,
+    required this.label,
+    required this.icon,
+    required this.backgroundColor,
+    required this.borderColor,
+    required this.iconColor,
+    required this.labelColor,
+    required this.onTap,
+    this.isLoading = false,
+  });
+
+  final String label;
+  final IconData icon;
+  final Color backgroundColor;
+  final Color borderColor;
+  final Color iconColor;
+  final Color labelColor;
+  final VoidCallback? onTap;
+  final bool isLoading;
+
+  @override
+  Widget build(BuildContext context) {
+    final disabled = onTap == null;
+    return Opacity(
+      opacity: disabled && !isLoading ? 0.55 : 1.0,
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(18),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 4),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                width: 56,
+                height: 56,
+                decoration: BoxDecoration(
+                  color: backgroundColor,
+                  borderRadius: BorderRadius.circular(18),
+                  border: Border.all(color: borderColor),
+                ),
+                alignment: Alignment.center,
+                child: isLoading
+                    ? SizedBox(
+                        width: 20,
+                        height: 20,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: iconColor,
+                        ),
+                      )
+                    : Icon(icon, size: 24, color: iconColor),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  color: labelColor,
                 ),
               ),
             ],
           ),
-        );
-      },
+        ),
+      ),
+    );
+  }
+}
+
+class _RiskMetaChip extends StatelessWidget {
+  const _RiskMetaChip({required this.label, required this.value});
+
+  final String label;
+  final String value;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      decoration: BoxDecoration(
+        color: PhantomColors.surfaceElevated,
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            '$label: ',
+            style: const TextStyle(
+              fontSize: 11.5,
+              color: PhantomColors.textSecondary,
+            ),
+          ),
+          Text(
+            value,
+            style: tabularStyle(
+              Theme.of(context).textTheme.bodySmall,
+              fontSize: 11.5,
+              fontWeight: FontWeight.w700,
+              color: PhantomColors.textPrimary,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _DashboardPositionTile extends StatelessWidget {
+  const _DashboardPositionTile({
+    super.key,
+    required this.position,
+    this.onTap,
+  });
+
+  final OpenPositionItem position;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final isNeg = isNegativeDecimal(position.unrealizedPnlQuote);
+    final isPos = isPositiveDecimal(position.unrealizedPnlQuote);
+    final pnlColor = isNeg
+        ? PhantomColors.negative
+        : isPos
+            ? PhantomColors.positive
+            : PhantomColors.textSecondary;
+
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(20),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+        child: Row(
+          children: [
+            TokenAvatar(symbol: position.symbol, size: 38),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    position.symbol,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w700,
+                      color: PhantomColors.textPrimary,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    '${formatDecimal(position.quantity, minDecimals: 2, maxDecimals: 6)} un.',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: tabularStyle(
+                      Theme.of(context).textTheme.bodySmall,
+                      fontSize: 12,
+                      color: PhantomColors.textSecondary,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 8),
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                Text(
+                  formatUsdt(position.marketValueQuote),
+                  style: tabularStyle(
+                    Theme.of(context).textTheme.bodyMedium,
+                    fontSize: 14,
+                    fontWeight: FontWeight.w700,
+                    color: PhantomColors.textPrimary,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  formatSignedUsdt(position.unrealizedPnlQuote),
+                  style: tabularStyle(
+                    Theme.of(context).textTheme.bodySmall,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: pnlColor,
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
     );
   }
 }

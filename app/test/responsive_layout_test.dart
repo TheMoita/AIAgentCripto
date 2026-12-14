@@ -33,9 +33,12 @@ void main() {
         baseUrl: 'http://10.0.2.2:8000',
         apiToken: 'token-360-test',
       );
+      final fakeApi = FakeTradingApiService(
+        initialConfig: FakeTradingApiService.defaultBotConfig(killSwitch: true),
+      );
       final controller = AppController(
         storage: storage,
-        apiService: FakeTradingApiService(),
+        apiService: fakeApi,
         updateService: FakeAppUpdateService(),
       );
       addTearDown(controller.dispose);
@@ -44,19 +47,15 @@ void main() {
       await tester.pumpWidget(AIAgentCriptoApp(controller: controller));
       await tester.pumpAndSettle();
 
-      // Tab 1: Dashboard + compact manual action buttons without truncation at 360px
+      // Tab 1: Phantom Dashboard + compact quick actions without truncation at 360px
+      expect(find.text('CAIA'), findsOneWidget);
       expect(find.text('Equity Total'), findsOneWidget);
       expect(find.text('1001.45 USDT'), findsOneWidget);
+      expect(find.byKey(const Key('kill_switch_banner')), findsOneWidget);
 
-      final dashboardScrollable = find.descendant(
-        of: find.byType(DashboardScreen),
-        matching: find.byType(Scrollable),
-      );
-      await tester.drag(dashboardScrollable, const Offset(0, -300));
-      await tester.pumpAndSettle();
-
-      expect(find.text('Monitor'), findsOneWidget);
       expect(find.text('Ciclo AI'), findsOneWidget);
+      expect(find.text('Monitor'), findsOneWidget);
+      expect(find.text('Kill Switch'), findsOneWidget);
       final monitorParagraph = tester.renderObject<RenderParagraph>(
         find.text('Monitor'),
       );
@@ -66,27 +65,35 @@ void main() {
       expect(monitorParagraph.didExceedMaxLines, isFalse);
       expect(cycleParagraph.didExceedMaxLines, isFalse);
 
+      final dashboardScrollable = find.descendant(
+        of: find.byType(DashboardScreen),
+        matching: find.byType(Scrollable),
+      );
+      await tester.drag(dashboardScrollable, const Offset(0, -250));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('dashboard_position_BTC/USDT')), findsOneWidget);
+
       // Tab 2: Sinais
-      await tester.tap(find.text('Sinais'));
+      await tester.tap(find.byKey(const Key('nav_tab_signals')));
       await tester.pumpAndSettle();
       expect(find.text('Pendentes de Aprovação (1)'), findsOneWidget);
 
-      // Tab 3: Portfólio & Auditoria (Posições, Ordens, Agente)
-      await tester.tap(find.text('Portfólio'));
+      // Tab 3: Portfólio (Posições, Ordens, Agente)
+      await tester.tap(find.byKey(const Key('nav_tab_portfolio')));
       await tester.pumpAndSettle();
       expect(find.text('BTC/USDT'), findsWidgets);
 
-      await tester.tap(find.text('Ordens'));
+      await tester.tap(find.byKey(const Key('portfolio_seg_orders')));
       await tester.pumpAndSettle();
       expect(find.text('SIGNAL'), findsOneWidget);
 
-      await tester.tap(find.text('Agente'));
+      await tester.tap(find.byKey(const Key('portfolio_seg_agent')));
       await tester.pumpAndSettle();
       expect(find.text('VALIDATION_ERROR'), findsOneWidget);
       expect(find.text('1.4k tok'), findsOneWidget);
 
-      // Tab 4: Definições (Connection + Editable Autonomous & Scanner + Read-only Risk)
-      await tester.tap(find.text('Definições'));
+      // Tab 4: Definições
+      await tester.tap(find.byKey(const Key('nav_tab_settings')));
       await tester.pumpAndSettle();
       expect(find.text('Testar Ligação'), findsOneWidget);
 
