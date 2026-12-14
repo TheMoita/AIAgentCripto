@@ -16,8 +16,14 @@ void main() {
     test('preserves decimal precision without floating-point drift', () {
       expect(formatUsdt('1000.00000000'), '1000.00 USDT');
       expect(formatUsdt('949.95123456'), '949.9512 USDT');
+      expect(formatUsdtFixed('999.918'), '999.92 USDT');
+      expect(formatUsdtFixed('80.00000000'), '80.00 USDT');
+      expect(formatUsdtFixed('949.95123456'), '949.95 USDT');
       expect(formatSignedUsdt('12.5'), '+12.50 USDT');
       expect(formatSignedUsdt('-4.1'), '-4.10 USDT');
+      expect(formatSignedUsdtFixed('1.454'), '+1.45 USDT');
+      expect(formatSignedUsdtFixed('-0.0001'), '0.00 USDT');
+      expect(formatSignedUsdtFixed('-4.1'), '-4.10 USDT');
       expect(formatPercent('0.03'), '3.00%');
       expect(formatPercent('0.0005'), '0.05%');
       expect(formatPercent('0.78', decimals: 0), '78%');

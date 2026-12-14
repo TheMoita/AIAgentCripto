@@ -18,10 +18,14 @@ class PortfolioAuditScreen extends StatefulWidget {
     super.key,
     required this.controller,
     required this.onOpenSettings,
+    this.selectedTab,
+    this.onTabChanged,
   });
 
   final AppController controller;
   final VoidCallback onOpenSettings;
+  final PortfolioAuditTab? selectedTab;
+  final ValueChanged<PortfolioAuditTab>? onTabChanged;
 
   @override
   State<PortfolioAuditScreen> createState() => _PortfolioAuditScreenState();
@@ -32,6 +36,7 @@ class _PortfolioAuditScreenState extends State<PortfolioAuditScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final activeTab = widget.selectedTab ?? _selectedTab;
     return ListenableBuilder(
       listenable: widget.controller,
       builder: (context, _) {
@@ -123,15 +128,16 @@ class _PortfolioAuditScreenState extends State<PortfolioAuditScreen> {
                       label: 'Agente',
                     ),
                   ],
-                  selectedValue: _selectedTab,
+                  selectedValue: activeTab,
                   onChanged: (tab) {
+                    widget.onTabChanged?.call(tab);
                     setState(() {
                       _selectedTab = tab;
                     });
                   },
                 ),
                 const SizedBox(height: 14),
-                switch (_selectedTab) {
+                switch (activeTab) {
                   PortfolioAuditTab.positions => _PositionsList(
                       positions: widget.controller.portfolio?.openPositions ??
                           const [],
@@ -226,7 +232,7 @@ class _PositionsList extends StatelessWidget {
                         crossAxisAlignment: CrossAxisAlignment.end,
                         children: [
                           Text(
-                            formatUsdt(pos.marketValueQuote),
+                            formatUsdtFixed(pos.marketValueQuote),
                             style: tabularStyle(
                               theme.textTheme.titleSmall,
                               fontWeight: FontWeight.w700,
@@ -235,7 +241,7 @@ class _PositionsList extends StatelessWidget {
                           ),
                           const SizedBox(height: 2),
                           Text(
-                            formatSignedUsdt(pos.unrealizedPnlQuote),
+                            formatSignedUsdtFixed(pos.unrealizedPnlQuote),
                             style: tabularStyle(
                               theme.textTheme.bodySmall,
                               fontWeight: FontWeight.w700,

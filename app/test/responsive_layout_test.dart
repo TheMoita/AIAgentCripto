@@ -53,6 +53,23 @@ void main() {
       expect(find.text('1001.45 USDT'), findsOneWidget);
       expect(find.byKey(const Key('kill_switch_banner')), findsOneWidget);
 
+      // Header pills sit side-by-side vertically centered, not stacked
+      final modePillCenterY = tester.getCenter(find.text('COPILOTO')).dy;
+      final envPillCenterY = tester.getCenter(find.text('PAPER')).dy;
+      expect(envPillCenterY, closeTo(modePillCenterY, 1.0));
+
+      // Monitor action uses monitor_heart_outlined icon
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('run_monitor_button')),
+          matching: find.byIcon(Icons.monitor_heart_outlined),
+        ),
+        findsOneWidget,
+      );
+
+      // Daily drawdown at 0.00% has zero residual progress bar fill
+      expect(find.byKey(const Key('daily_risk_progress_fill')), findsNothing);
+
       expect(find.text('Ciclo AI'), findsOneWidget);
       expect(find.text('Monitor'), findsOneWidget);
       expect(find.text('Kill Switch'), findsOneWidget);
@@ -113,7 +130,14 @@ void main() {
 
       await tester.drag(settingsScrollable, const Offset(0, -450));
       await tester.pumpAndSettle();
-      expect(find.text('BTC/USDT, ETH/USDT, SOL/USDT'), findsOneWidget);
+      expect(find.text('BTC/USDT'), findsWidgets);
+      expect(find.text('ETH/USDT'), findsWidgets);
+      expect(find.text('SOL/USDT'), findsWidgets);
+      expect(find.text('Cooldown (Normal / SL)'), findsOneWidget);
+      final cooldownParagraph = tester.renderObject<RenderParagraph>(
+        find.text('Cooldown (Normal / SL)'),
+      );
+      expect(cooldownParagraph.didExceedMaxLines, isFalse);
 
       FlutterError.onError = previousOnError;
       expect(tester.takeException(), isNull);

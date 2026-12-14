@@ -327,24 +327,28 @@ class DashboardScreen extends StatelessWidget {
                     ),
                     const Spacer(),
                     Flexible(
-                      child: Wrap(
-                        spacing: 6,
-                        runSpacing: 4,
-                        alignment: WrapAlignment.end,
-                        children: [
-                          StatusBadge(
-                            label: isAutonomous ? 'AUTÓNOMO' : 'COPILOTO',
-                            color: isAutonomous
-                                ? PhantomColors.warning
-                                : PhantomColors.accent,
-                          ),
-                          StatusBadge(
-                            label: tradingMode,
-                            color: tradingMode == 'PAPER'
-                                ? PhantomColors.accentStrong
-                                : PhantomColors.warning,
-                          ),
-                        ],
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        alignment: Alignment.centerRight,
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.center,
+                          children: [
+                            StatusBadge(
+                              label: isAutonomous ? 'AUTÓNOMO' : 'COPILOTO',
+                              color: isAutonomous
+                                  ? PhantomColors.warning
+                                  : PhantomColors.accent,
+                            ),
+                            const SizedBox(width: 6),
+                            StatusBadge(
+                              label: tradingMode,
+                              color: tradingMode == 'PAPER'
+                                  ? PhantomColors.accentStrong
+                                  : PhantomColors.warning,
+                            ),
+                          ],
+                        ),
                       ),
                     ),
                   ],
@@ -430,7 +434,7 @@ class DashboardScreen extends StatelessWidget {
                     FittedBox(
                       fit: BoxFit.scaleDown,
                       child: Text(
-                        formatUsdt(balance?.totalEquityQuote),
+                        formatUsdtFixed(balance?.totalEquityQuote),
                         maxLines: 1,
                         style: tabularStyle(
                           theme.textTheme.headlineLarge,
@@ -458,7 +462,7 @@ class DashboardScreen extends StatelessWidget {
                         ),
                       ),
                       child: Text(
-                        '${formatSignedUsdt(unrealizedRaw)} (${_formatPnlPct(balance)})',
+                        '${formatSignedUsdtFixed(unrealizedRaw)} (${_formatPnlPct(balance)})',
                         style: tabularStyle(
                           theme.textTheme.labelMedium,
                           fontSize: 12.5,
@@ -474,7 +478,7 @@ class DashboardScreen extends StatelessWidget {
                       runSpacing: 4,
                       children: [
                         Text(
-                          'Livre: ${formatUsdt(balance?.availableQuoteBalance)}',
+                          'Livre: ${formatUsdtFixed(balance?.availableQuoteBalance)}',
                           style: tabularStyle(
                             theme.textTheme.bodySmall,
                             fontSize: 12.5,
@@ -486,7 +490,7 @@ class DashboardScreen extends StatelessWidget {
                           style: TextStyle(color: PhantomColors.textSecondary),
                         ),
                         Text(
-                          'Alocado: ${formatUsdt(balance?.allocatedQuoteValue)}',
+                          'Alocado: ${formatUsdtFixed(balance?.allocatedQuoteValue)}',
                           style: tabularStyle(
                             theme.textTheme.bodySmall,
                             fontSize: 12.5,
@@ -527,7 +531,7 @@ class DashboardScreen extends StatelessWidget {
                       child: _QuickActionSquircle(
                         key: const Key('run_monitor_button'),
                         label: 'Monitor',
-                        icon: Icons.radar_rounded,
+                        icon: Icons.monitor_heart_outlined,
                         isLoading: controller.isRunningMonitor,
                         backgroundColor: PhantomColors.surfaceElevated,
                         borderColor: PhantomColors.subtleBorder,
@@ -701,14 +705,35 @@ class DashboardScreen extends StatelessWidget {
                           ],
                         ),
                         const SizedBox(height: 10),
-                        ClipRRect(
-                          borderRadius: BorderRadius.circular(999),
-                          child: LinearProgressIndicator(
-                            value: drawdownRatio,
-                            minHeight: 6,
-                            backgroundColor: PhantomColors.surfaceElevated,
-                            color: drawdownBarColor,
-                          ),
+                        LayoutBuilder(
+                          builder: (context, constraints) {
+                            final fillWidth = drawdownRatio > 0
+                                ? (constraints.maxWidth * drawdownRatio).clamp(
+                                    0.0,
+                                    constraints.maxWidth,
+                                  )
+                                : 0.0;
+                            return Container(
+                              height: 6,
+                              width: double.infinity,
+                              decoration: BoxDecoration(
+                                color: PhantomColors.surfaceElevated,
+                                borderRadius: BorderRadius.circular(999),
+                              ),
+                              alignment: Alignment.centerLeft,
+                              child: fillWidth > 0
+                                  ? Container(
+                                      key: const Key('daily_risk_progress_fill'),
+                                      width: fillWidth,
+                                      height: 6,
+                                      decoration: BoxDecoration(
+                                        color: drawdownBarColor,
+                                        borderRadius: BorderRadius.circular(999),
+                                      ),
+                                    )
+                                  : null,
+                            );
+                          },
                         ),
                         const SizedBox(height: 12),
                         Wrap(
@@ -728,7 +753,9 @@ class DashboardScreen extends StatelessWidget {
                             ),
                             _RiskMetaChip(
                               label: 'PnL Dia',
-                              value: formatSignedUsdt(balance?.dailyPnlQuote),
+                              value: formatSignedUsdtFixed(
+                                balance?.dailyPnlQuote,
+                              ),
                             ),
                           ],
                         ),
@@ -972,7 +999,7 @@ class _DashboardPositionTile extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.end,
               children: [
                 Text(
-                  formatUsdt(position.marketValueQuote),
+                  formatUsdtFixed(position.marketValueQuote),
                   style: tabularStyle(
                     Theme.of(context).textTheme.bodyMedium,
                     fontSize: 14,
@@ -982,7 +1009,7 @@ class _DashboardPositionTile extends StatelessWidget {
                 ),
                 const SizedBox(height: 2),
                 Text(
-                  formatSignedUsdt(position.unrealizedPnlQuote),
+                  formatSignedUsdtFixed(position.unrealizedPnlQuote),
                   style: tabularStyle(
                     Theme.of(context).textTheme.bodySmall,
                     fontSize: 12,

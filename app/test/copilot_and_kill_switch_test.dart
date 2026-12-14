@@ -102,7 +102,7 @@ void main() {
       expect(setup.api.lastKillSwitchValue, isFalse);
       expect(find.byKey(const Key('kill_switch_banner')), findsNothing);
 
-      // Tap open position preview tile -> opens Portfólio tab
+      // Tap open position preview tile -> opens Portfólio tab on Posições
       final dashboardScrollable = find.descendant(
         of: find.byType(DashboardScreen),
         matching: find.byType(Scrollable),
@@ -119,6 +119,54 @@ void main() {
         find.descendant(of: island, matching: find.text('Portfólio')),
         findsOneWidget,
       );
+      expect(find.text('Entrada'), findsOneWidget);
+
+      // Switch Portfolio to Ordens, return to Dashboard, then tap "Ver tudo" -> resets to Posições
+      await tester.tap(find.byKey(const Key('portfolio_seg_orders')));
+      await tester.pumpAndSettle();
+      expect(find.text('SIGNAL'), findsOneWidget);
+
+      // Dismiss active snackbars so the floating nav island is unobstructed in rapid test taps
+      ScaffoldMessenger.of(
+        tester.element(find.byType(Scaffold).first),
+      ).clearSnackBars();
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('nav_tab_dashboard')));
+      await tester.pumpAndSettle();
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('dashboard_see_all_positions')),
+        200,
+        scrollable: dashboardScrollable,
+      );
+      await tester.tap(find.byKey(const Key('dashboard_see_all_positions')));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Entrada'), findsOneWidget);
+      expect(find.text('SIGNAL'), findsNothing);
+
+      // Switch Portfolio to Agente, return to Dashboard, then tap position tile -> resets to Posições
+      await tester.tap(find.byKey(const Key('portfolio_seg_agent')));
+      await tester.pumpAndSettle();
+      expect(find.text('VALIDATION_ERROR'), findsOneWidget);
+
+      ScaffoldMessenger.of(
+        tester.element(find.byType(Scaffold).first),
+      ).clearSnackBars();
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('nav_tab_dashboard')));
+      await tester.pumpAndSettle();
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('dashboard_position_BTC/USDT')),
+        200,
+        scrollable: dashboardScrollable,
+      );
+      await tester.tap(find.byKey(const Key('dashboard_position_BTC/USDT')));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Entrada'), findsOneWidget);
+      expect(find.text('VALIDATION_ERROR'), findsNothing);
     },
   );
 

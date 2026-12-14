@@ -19,9 +19,11 @@ class HomeShell extends StatefulWidget {
 
 class _HomeShellState extends State<HomeShell> {
   int _currentIndex = 0;
+  PortfolioAuditTab _portfolioTab = PortfolioAuditTab.positions;
 
-  void _openPortfolio() {
+  void _openPortfolioPositions() {
     setState(() {
+      _portfolioTab = PortfolioAuditTab.positions;
       _currentIndex = 2;
     });
   }
@@ -42,7 +44,7 @@ class _HomeShellState extends State<HomeShell> {
           DashboardScreen(
             controller: widget.controller,
             onOpenSettings: _openSettings,
-            onOpenPortfolio: _openPortfolio,
+            onOpenPortfolio: _openPortfolioPositions,
           ),
           SignalsScreen(
             controller: widget.controller,
@@ -51,6 +53,12 @@ class _HomeShellState extends State<HomeShell> {
           PortfolioAuditScreen(
             controller: widget.controller,
             onOpenSettings: _openSettings,
+            selectedTab: _portfolioTab,
+            onTabChanged: (tab) {
+              setState(() {
+                _portfolioTab = tab;
+              });
+            },
           ),
           SettingsScreen(controller: widget.controller),
         ];

@@ -79,6 +79,31 @@ String formatDecimal(
   return '$sign${parsed.intPart}.$frac';
 }
 
+String? _roundDecimalString(String? raw, int decimals) {
+  final parsed = _splitDecimal(raw);
+  if (parsed == null) {
+    return null;
+  }
+  final paddedFrac = parsed.fracPart.padRight(decimals + 1, '0');
+  final keptFrac = paddedFrac.substring(0, decimals);
+  final roundDigit = int.parse(paddedFrac[decimals]);
+  final combinedDigits = '${parsed.intPart}$keptFrac';
+  var scaled = BigInt.parse(combinedDigits);
+  if (roundDigit >= 5) {
+    scaled += BigInt.one;
+  }
+  if (scaled == BigInt.zero) {
+    return decimals > 0 ? '0.${'0' * decimals}' : '0';
+  }
+  final sign = parsed.negative ? '-' : '';
+  if (decimals == 0) {
+    return '$sign$scaled';
+  }
+  final s = scaled.toString().padLeft(decimals + 1, '0');
+  final splitAt = s.length - decimals;
+  return '$sign${s.substring(0, splitAt)}.${s.substring(splitAt)}';
+}
+
 String formatUsdt(String? raw, {int decimals = 2}) {
   final formatted = formatDecimal(
     raw,
@@ -104,6 +129,26 @@ String formatSignedUsdt(String? raw) {
     return '$formatted USDT';
   }
   return '+$formatted USDT';
+}
+
+String formatUsdtFixed(String? raw, {int decimals = 2}) {
+  final rounded = _roundDecimalString(raw, decimals);
+  if (rounded == null) {
+    return '--';
+  }
+  return '$rounded USDT';
+}
+
+String formatSignedUsdtFixed(String? raw, {int decimals = 2}) {
+  final rounded = _roundDecimalString(raw, decimals);
+  if (rounded == null) {
+    return '--';
+  }
+  final zero = decimals > 0 ? '0.${'0' * decimals}' : '0';
+  if (rounded.startsWith('-') || rounded == zero) {
+    return '$rounded USDT';
+  }
+  return '+$rounded USDT';
 }
 
 /// Converts a ratio string like "0.03" into "3.00%" without floating-point drift.

@@ -842,10 +842,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     padding: const EdgeInsets.all(16),
                     child: Column(
                       children: [
-                        _ParamRow(
-                          label: 'Whitelist',
-                          value: risk.pairWhitelist.join(', '),
-                        ),
+                        _WhitelistParamRow(pairs: risk.pairWhitelist),
                         const Divider(height: 18),
                         _ParamRow(
                           label: 'Universo / Scanner',
@@ -880,7 +877,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         ),
                         const Divider(height: 18),
                         _ParamRow(
-                          label: 'Cooldown / Cooldown SL',
+                          label: 'Cooldown (Normal / SL)',
                           value:
                               '${risk.symbolCooldownMinutes} min · ${risk.slCooldownHours} h',
                         ),
@@ -907,6 +904,64 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 }
 
+class _WhitelistParamRow extends StatelessWidget {
+  const _WhitelistParamRow({required this.pairs});
+
+  final List<String> pairs;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: const EdgeInsets.only(top: 3),
+          child: Text(
+            'Whitelist',
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: PhantomColors.textSecondary,
+            ),
+          ),
+        ),
+        const SizedBox(width: 12),
+        Expanded(
+          child: Wrap(
+            alignment: WrapAlignment.end,
+            spacing: 6,
+            runSpacing: 6,
+            children: pairs
+                .map(
+                  (pair) => Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 3,
+                    ),
+                    decoration: BoxDecoration(
+                      color: PhantomColors.surfaceElevated,
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Text(
+                      pair,
+                      softWrap: false,
+                      maxLines: 1,
+                      style: tabularStyle(
+                        theme.textTheme.bodySmall,
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w700,
+                        color: PhantomColors.textPrimary,
+                      ),
+                    ),
+                  ),
+                )
+                .toList(),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
 class _ParamRow extends StatelessWidget {
   const _ParamRow({required this.label, required this.value});
 
@@ -920,7 +975,7 @@ class _ParamRow extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Expanded(
-          flex: 5,
+          flex: 6,
           child: Text(
             label,
             style: theme.textTheme.bodySmall?.copyWith(
@@ -930,7 +985,7 @@ class _ParamRow extends StatelessWidget {
         ),
         const SizedBox(width: 8),
         Expanded(
-          flex: 6,
+          flex: 5,
           child: Text(
             value,
             textAlign: TextAlign.right,
