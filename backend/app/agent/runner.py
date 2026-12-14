@@ -3,7 +3,7 @@
 import json
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, FrozenSet, Optional, Set
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 from sqlalchemy import func, select
@@ -68,6 +68,15 @@ class TradingAgentRunner:
         self._llm = llm_provider
         self._context_collector = context_collector or SafeContextCollector()
         self._sleep_fn = sleep_fn or time.sleep
+        self._degraded_models: Set[str] = set()
+
+    @property
+    def degraded_models(self) -> FrozenSet[str]:
+        return frozenset(self._degraded_models)
+
+    def reset_cycle_state(self) -> None:
+        """Reset per-cycle degraded models so the next cycle retries the full chain."""
+        self._degraded_models.clear()
 
     def pause_between_symbols(self) -> None:
         """Wait configured delay between consecutive symbol LLM calls."""
@@ -174,6 +183,7 @@ class TradingAgentRunner:
         indicators: IndicatorSnapshot,
         market_data: Optional[MarketDataProvider] = None,
         now: Optional[datetime] = None,
+        degraded_models: Optional[Set[str]] = None,
     ) -> AgentRunOutcome:
         """Invoke LLMProvider, strictly validate JSON, log AgentRunRow, and route through RiskEngine."""
         eval_now = _ensure_utc(now or _utcnow())
@@ -230,10 +240,21 @@ class TradingAgentRunner:
             bot_config=bot_config,
         )
 
+        active_degraded = (
+            degraded_models if degraded_models is not None else self._degraded_models
+        )
         start = time.monotonic()
         try:
-            llm_response = self._llm.generate_signal(SYSTEM_PROMPT, input_context)
+            llm_response = self._llm.generate_signal_with_skips(
+                SYSTEM_PROMPT,
+                input_context,
+                skip_models=active_degraded,
+            )
+            if llm_response.degraded_models:
+                active_degraded.update(llm_response.degraded_models)
         except LLMProviderError as exc:
+            if exc.degraded_models:
+                active_degraded.update(exc.degraded_models)
             latency_ms = max(0, int((time.monotonic() - start) * 1000))
             failed_model = exc.model_name or self._llm.model_name
             run_row = AgentRunRow(

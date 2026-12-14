@@ -1,7 +1,9 @@
 import 'package:ai_agent_cripto_app/app.dart';
+import 'package:ai_agent_cripto_app/screens/dashboard_screen.dart';
 import 'package:ai_agent_cripto_app/services/config_storage.dart';
 import 'package:ai_agent_cripto_app/state/app_controller.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'fakes/fake_app_update_service.dart';
@@ -41,9 +43,27 @@ void main() {
       await tester.pumpWidget(AIAgentCriptoApp(controller: controller));
       await tester.pumpAndSettle();
 
-      // Tab 1: Dashboard
+      // Tab 1: Dashboard + compact manual action buttons without truncation at 360px
       expect(find.text('Equity Total'), findsOneWidget);
       expect(find.text('1001.45 USDT'), findsOneWidget);
+
+      final dashboardScrollable = find.descendant(
+        of: find.byType(DashboardScreen),
+        matching: find.byType(Scrollable),
+      );
+      await tester.drag(dashboardScrollable, const Offset(0, -300));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Monitor'), findsOneWidget);
+      expect(find.text('Ciclo AI'), findsOneWidget);
+      final monitorParagraph = tester.renderObject<RenderParagraph>(
+        find.text('Monitor'),
+      );
+      final cycleParagraph = tester.renderObject<RenderParagraph>(
+        find.text('Ciclo AI'),
+      );
+      expect(monitorParagraph.didExceedMaxLines, isFalse);
+      expect(cycleParagraph.didExceedMaxLines, isFalse);
 
       // Tab 2: Sinais
       await tester.tap(find.text('Sinais'));

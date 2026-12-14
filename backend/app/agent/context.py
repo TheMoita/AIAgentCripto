@@ -2,6 +2,7 @@
 
 import html
 import re
+import threading
 from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -108,25 +109,51 @@ class SafeContextCollector:
         provider: Optional[ExternalContextProvider] = None,
         max_items: int = 5,
         max_chars: int = 180,
+        timeout_seconds: float = 4.0,
     ) -> None:
         self._provider = provider or NullExternalContextProvider()
         self._max_items = max_items
         self._max_chars = max_chars
+        self._timeout_seconds = timeout_seconds
 
     def collect(self, symbol: str) -> Dict[str, Any]:
-        """Collect and sanitize external news; degrades safely on any failure/timeout."""
-        try:
-            raw_items = self._provider.fetch_raw_news(symbol)
+        """Collect and sanitize external news; degrades safely on any failure or timeout."""
+        if isinstance(self._provider, NullExternalContextProvider):
             return build_untrusted_news_block(
-                raw_items,
+                [],
                 max_items=self._max_items,
                 max_chars=self._max_chars,
                 status="ok",
             )
-        except Exception:
+
+        result_holder: Dict[str, Any] = {}
+        error_holder: Dict[str, Exception] = {}
+
+        def _worker() -> None:
+            try:
+                result_holder["items"] = self._provider.fetch_raw_news(symbol)
+            except Exception as exc:  # pragma: no cover - captured via error_holder
+                error_holder["error"] = exc
+
+        worker = threading.Thread(
+            target=_worker,
+            daemon=True,
+            name="safe-context-collector",
+        )
+        worker.start()
+        worker.join(timeout=self._timeout_seconds)
+
+        if worker.is_alive() or "error" in error_holder or "items" not in result_holder:
             return build_untrusted_news_block(
                 [],
                 max_items=self._max_items,
                 max_chars=self._max_chars,
                 status="unavailable",
             )
+
+        return build_untrusted_news_block(
+            result_holder["items"],
+            max_items=self._max_items,
+            max_chars=self._max_chars,
+            status="ok",
+        )

@@ -181,6 +181,7 @@ class MarketDataProvider:
         exchange_id: str = "binance",
         whitelist_symbols: Iterable[str] = ("BTC/USDT", "ETH/USDT", "SOL/USDT"),
         exchange_client: Optional[Any] = None,
+        timeout_ms: int = 10000,
     ) -> None:
         self.exchange_id = exchange_id.strip().lower()
         normalized_whitelist: FrozenSet[str] = frozenset(
@@ -190,6 +191,7 @@ class MarketDataProvider:
             raise ValueError("whitelist_symbols must contain at least one symbol.")
         self.whitelist_symbols = normalized_whitelist
         self._exchange = exchange_client
+        self._timeout_ms = timeout_ms
 
     def _get_exchange(self) -> Any:
         if self._exchange is not None:
@@ -200,6 +202,7 @@ class MarketDataProvider:
         self._exchange = exchange_cls(
             {
                 "enableRateLimit": True,
+                "timeout": self._timeout_ms,
                 "options": {"defaultType": "spot"},
             }
         )

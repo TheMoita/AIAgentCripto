@@ -1,6 +1,7 @@
 """Offline tests for Phase 3: sanitizer, AI agent structured outputs, audit, scheduler, and revalidation."""
 
 import json
+import logging
 import os
 import threading
 import time
@@ -1078,7 +1079,8 @@ def test_run_cycle_returns_202_started_and_already_running_with_cycle_running_fl
 
 
 def test_gemini_retries_503_429_timeout_fallback_thinking_budget_and_usage_metadata(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     db_url = _setup_db(tmp_path, "gemini_retry_fallback.db", monkeypatch)
     settings = _make_settings(
@@ -1086,10 +1088,11 @@ def test_gemini_retries_503_429_timeout_fallback_thinking_budget_and_usage_metad
         llm_provider="gemini",
         llm_model="gemini-2.5-pro",
         llm_fallback_models=("gemini-2.5-flash",),
-        llm_timeout_seconds=90.0,
+        llm_timeout_seconds=25.0,
         llm_max_output_tokens=1024,
         llm_thinking_budget=None,
     )
+    assert settings.llm_timeout_seconds == 25.0
     assert "pt-PT" in SYSTEM_PROMPT
     assert "EMA20" in SYSTEM_PROMPT
 
@@ -1105,8 +1108,6 @@ def test_gemini_retries_503_429_timeout_fallback_thinking_budget_and_usage_metad
             pro_attempt = sum(1 for p in attempts if "gemini-2.5-pro" in p)
             if pro_attempt == 1:
                 return httpx.Response(503, request=request, text="Service unavailable")
-            if pro_attempt == 2:
-                return httpx.Response(429, request=request, text="Rate limited")
             raise httpx.ReadTimeout("Simulated read timeout", request=request)
 
         # Fallback model gemini-2.5-flash succeeds with thought part + final JSON + usageMetadata
@@ -1145,6 +1146,7 @@ def test_gemini_retries_503_429_timeout_fallback_thinking_budget_and_usage_metad
             },
         )
 
+    # Uses default retry_delays=(2.0,) -> max 1 retry of 2s per model
     provider_no_budget = GeminiLLMProvider(
         api_key="test-key-secret",
         model_name=settings.llm_model,
@@ -1152,7 +1154,6 @@ def test_gemini_retries_503_429_timeout_fallback_thinking_budget_and_usage_metad
         timeout_seconds=settings.llm_timeout_seconds,
         max_output_tokens=settings.llm_max_output_tokens,
         thinking_budget=settings.llm_thinking_budget,
-        retry_delays=(3.0, 6.0),
         sleep_fn=sleep_calls.append,
         transport=httpx.MockTransport(transport_handler),
     )
@@ -1177,19 +1178,43 @@ def test_gemini_retries_503_429_timeout_fallback_thinking_budget_and_usage_metad
     client = TestClient(app)
     headers = {"Authorization": f"Bearer {AUTH_TOKEN}"}
 
-    resp = client.post(
-        "/api/v1/agent/run-cycle",
-        headers=headers,
-        json={"symbol": "BTC/USDT", "timeframe": "4h"},
-    )
+    recorded_logs: List[str] = []
+
+    class _ListHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            recorded_logs.append(self.format(record))
+
+    uv_logger = logging.getLogger("uvicorn.error")
+    old_level = uv_logger.level
+    list_handler = _ListHandler()
+    uv_logger.addHandler(list_handler)
+    uv_logger.setLevel(logging.INFO)
+    try:
+        resp = client.post(
+            "/api/v1/agent/run-cycle",
+            headers=headers,
+            json={"symbol": "BTC/USDT", "timeframe": "4h"},
+        )
+    finally:
+        uv_logger.removeHandler(list_handler)
+        uv_logger.setLevel(old_level)
+
     assert resp.status_code == 202
     assert resp.json() == {"status": "started"}
 
-    # 3 attempts on primary (initial + 2 retries [3.0, 6.0]), then 1 on fallback
-    assert len(attempts) == 4
-    assert sum(1 for p in attempts if "gemini-2.5-pro" in p) == 3
+    # 2 attempts on primary (initial + 1 short retry [2.0]), then 1 on fallback
+    assert len(attempts) == 3
+    assert sum(1 for p in attempts if "gemini-2.5-pro" in p) == 2
     assert sum(1 for p in attempts if "gemini-2.5-flash" in p) == 1
-    assert sleep_calls == [3.0, 6.0]
+    assert sleep_calls == [2.0]
+
+    log_text = "\n".join(recorded_logs)
+    assert "symbol=BTC/USDT" in log_text
+    assert "model=gemini-2.5-pro" in log_text
+    assert "model=gemini-2.5-flash" in log_text
+    assert "attempt=" in log_text
+    assert "latency_ms=" in log_text
+    assert "failing over" in log_text
 
     # When thinking_budget=None, thinkingConfig is omitted; maxOutputTokens=1024
     gen_cfg = sent_bodies[0]["generationConfig"]
@@ -1316,5 +1341,214 @@ def test_daily_llm_call_limit_and_symbol_delay(
         assert counting_llm.calls == 2
         assert all(item.status == "SKIPPED" for item in res_2.items)
         assert sleep_calls == [3.0, 3.0]
+    finally:
+        engine.dispose()
+
+
+def test_degraded_models_skipped_in_same_cycle_and_reset_next_cycle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_url = _setup_db(tmp_path, "degraded_models_cycle.db", monkeypatch)
+    settings = _make_settings(
+        db_url,
+        llm_provider="gemini",
+        llm_model="gemini-2.5-pro",
+        llm_fallback_models=("gemini-2.5-flash",),
+        llm_symbol_delay_seconds=0.0,
+    )
+    engine = create_db_engine(db_url)
+    SessionFactory = create_session_factory(engine)
+    broker = PaperBroker(session_factory=SessionFactory, settings=settings)
+    market_data = MarketDataProvider(
+        exchange_id="binance",
+        whitelist_symbols=settings.pair_whitelist,
+        exchange_client=_FakeCcxtExchange(
+            {
+                "BTC/USDT": Decimal("50000"),
+                "ETH/USDT": Decimal("3000"),
+                "SOL/USDT": Decimal("100"),
+            }
+        ),
+    )
+
+    cycle_phase = {"primary_healthy": False}
+    call_log: List[tuple] = []
+    sleep_calls: List[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        user_ctx = json.loads(body["contents"][0]["parts"][0]["text"])
+        sym = user_ctx["symbol"]
+        model_path = request.url.path
+        model_id = model_path.split("/models/")[1].split(":generateContent")[0]
+        call_log.append((sym, model_id))
+
+        if model_id == "gemini-2.5-pro" and not cycle_phase["primary_healthy"]:
+            return httpx.Response(429, request=request, text="Quota/rate limit")
+
+        payload = json.dumps(
+            {
+                "action": "HOLD",
+                "symbol": sym,
+                "timeframe": "4h",
+                "confidence": 0.55,
+                "stop_loss_pct": None,
+                "take_profit_pct": None,
+                "position_size_pct": None,
+                "reasoning": "Aguardar confirmação de tendência.",
+            }
+        )
+        return httpx.Response(
+            200,
+            request=request,
+            json={"candidates": [{"content": {"parts": [{"text": payload}]}}]},
+        )
+
+    provider = GeminiLLMProvider(
+        api_key="test-key-secret",
+        model_name=settings.llm_model,
+        fallback_models=settings.llm_fallback_models,
+        timeout_seconds=settings.llm_timeout_seconds,
+        sleep_fn=sleep_calls.append,
+        transport=httpx.MockTransport(handler),
+    )
+    runner = TradingAgentRunner(
+        settings=settings,
+        broker=broker,
+        llm_provider=provider,
+        context_collector=SafeContextCollector(
+            provider=_InjectedExternalContextProvider()
+        ),
+        sleep_fn=lambda _: None,
+    )
+    scheduler = TradingScheduler(
+        settings=settings,
+        session_factory=SessionFactory,
+        broker=broker,
+        market_data=market_data,
+        agent_runner=runner,
+    )
+
+    try:
+        # Cycle 1: 1st symbol retries primary once (2 attempts, 2.0s) then falls back;
+        # symbols 2 and 3 short-circuit directly to gemini-2.5-flash!
+        res1 = scheduler.run_analysis_cycle()
+        assert len(res1.items) == 3
+        assert all(item.status == "SUCCESS" for item in res1.items)
+        assert all(item.model_name == "gemini-2.5-flash" for item in res1.items)
+        assert sleep_calls == [2.0]
+        # Exactly 2 attempts on primary (only for symbol 0) + 3 on fallback (all 3 symbols)
+        assert sum(1 for _, m in call_log if m == "gemini-2.5-pro") == 2
+        assert sum(1 for _, m in call_log if m == "gemini-2.5-flash") == 3
+        assert runner.degraded_models == frozenset()
+
+        # Cycle 2: primary recovers; chain is reset at cycle boundary so all 3 use primary
+        call_log.clear()
+        cycle_phase["primary_healthy"] = True
+        res2 = scheduler.run_analysis_cycle()
+        assert len(res2.items) == 3
+        assert all(item.model_name == "gemini-2.5-pro" for item in res2.items)
+        assert sum(1 for _, m in call_log if m == "gemini-2.5-pro") == 3
+        assert sum(1 for _, m in call_log if m == "gemini-2.5-flash") == 0
+    finally:
+        engine.dispose()
+
+
+def test_cycle_lock_released_on_error_per_symbol_commit_and_timeouts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. MarketDataProvider configures 10s ccxt timeout (10000 ms)
+    captured_ccxt_cfg: List[Dict[str, Any]] = []
+
+    class _FakeCcxtCtor:
+        def __init__(self, cfg: Dict[str, Any]) -> None:
+            captured_ccxt_cfg.append(cfg)
+
+    import app.market_data as md_mod
+
+    monkeypatch.setattr(md_mod.ccxt, "binance", _FakeCcxtCtor)
+    md_real_cfg = MarketDataProvider(exchange_id="binance")
+    md_real_cfg._get_exchange()
+    assert captured_ccxt_cfg[0]["timeout"] == 10000
+
+    # 2. SafeContextCollector respects timeout and degrades cleanly
+    class _SlowContextProvider(ExternalContextProvider):
+        def fetch_raw_news(self, symbol: str) -> List[str]:
+            time.sleep(0.5)
+            return ["late news"]
+
+    slow_collector = SafeContextCollector(
+        provider=_SlowContextProvider(), timeout_seconds=0.05
+    )
+    t0 = time.monotonic()
+    ctx = slow_collector.collect("BTC/USDT")
+    elapsed = time.monotonic() - t0
+    assert ctx["UNTRUSTED_MARKET_NEWS"]["status"] == "unavailable"
+    assert ctx["UNTRUSTED_MARKET_NEWS"]["items"] == []
+    assert elapsed < 0.35
+
+    # 3. Per-symbol commit & guaranteed lock release on unexpected error
+    db_url = _setup_db(tmp_path, "lock_release_commit.db", monkeypatch)
+    settings = _make_settings(db_url)
+    engine = create_db_engine(db_url)
+    SessionFactory = create_session_factory(engine)
+    broker = PaperBroker(session_factory=SessionFactory, settings=settings)
+
+    class _PartialFailCcxt(_FakeCcxtExchange):
+        def fetch_ohlcv(
+            self, symbol: str, timeframe: str = "4h", limit: int = 100
+        ) -> List[List[Any]]:
+            if symbol == "ETH/USDT":
+                raise RuntimeError("Simulated ccxt timeout on ETH/USDT")
+            return super().fetch_ohlcv(symbol, timeframe=timeframe, limit=limit)
+
+    market_data = MarketDataProvider(
+        exchange_id="binance",
+        whitelist_symbols=settings.pair_whitelist,
+        exchange_client=_PartialFailCcxt(
+            {
+                "BTC/USDT": Decimal("50000"),
+                "ETH/USDT": Decimal("3000"),
+                "SOL/USDT": Decimal("100"),
+            }
+        ),
+    )
+    runner = TradingAgentRunner(
+        settings=settings,
+        broker=broker,
+        llm_provider=MockLLMProvider(),
+        sleep_fn=lambda _: None,
+    )
+    scheduler = TradingScheduler(
+        settings=settings,
+        session_factory=SessionFactory,
+        broker=broker,
+        market_data=market_data,
+        agent_runner=runner,
+    )
+
+    try:
+        res = scheduler.run_analysis_cycle()
+        assert len(res.items) == 3
+        by_sym = {item.symbol: item for item in res.items}
+        assert by_sym["BTC/USDT"].status == "SUCCESS"
+        assert by_sym["ETH/USDT"].status == "PROVIDER_ERROR"
+        assert by_sym["SOL/USDT"].status == "SUCCESS"
+        assert scheduler.is_analysis_running is False
+
+        with SessionFactory() as session:
+            persisted = list(session.scalars(select(AgentRunRow)).all())
+            assert len(persisted) == 3
+
+        # Even if _run_analysis_cycle_locked raises unexpectedly, lock is still released
+        def _boom(*args: Any, **kwargs: Any) -> Any:
+            raise RuntimeError("Unexpected crash")
+
+        monkeypatch.setattr(scheduler, "_run_analysis_cycle_locked", _boom)
+        assert scheduler.reserve_analysis_cycle() is True
+        assert scheduler.is_analysis_running is True
+        with pytest.raises(RuntimeError, match="Unexpected crash"):
+            scheduler.run_reserved_analysis_cycle()
+        assert scheduler.is_analysis_running is False
     finally:
         engine.dispose()

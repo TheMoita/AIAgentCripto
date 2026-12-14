@@ -493,6 +493,9 @@ class DashboardScreen extends StatelessWidget {
                                   : () => _runMonitor(context),
                               style: OutlinedButton.styleFrom(
                                 minimumSize: const Size(0, 42),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                ),
                               ),
                               icon: controller.isRunningMonitor
                                   ? const SizedBox(
@@ -505,9 +508,8 @@ class DashboardScreen extends StatelessWidget {
                                   : const Icon(Icons.monitor_heart_outlined,
                                       size: 18),
                               label: const Text(
-                                'Executar Monitor',
+                                'Monitor',
                                 softWrap: false,
-                                overflow: TextOverflow.ellipsis,
                               ),
                             ),
                           ),
@@ -522,6 +524,9 @@ class DashboardScreen extends StatelessWidget {
                                   : () => _runAgentCycle(context),
                               style: FilledButton.styleFrom(
                                 minimumSize: const Size(0, 42),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                ),
                               ),
                               icon: controller.isRunningAgentCycle ||
                                       controller.isCycleRunning
@@ -535,9 +540,8 @@ class DashboardScreen extends StatelessWidget {
                                   : const Icon(Icons.smart_toy_outlined,
                                       size: 18),
                               label: const Text(
-                                'Correr Ciclo AI',
+                                'Ciclo AI',
                                 softWrap: false,
-                                overflow: TextOverflow.ellipsis,
                               ),
                             ),
                           ),

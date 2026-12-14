@@ -3,7 +3,7 @@
 import logging
 import threading
 from datetime import datetime, timezone
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Set
 
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import sessionmaker
@@ -209,6 +209,7 @@ class TradingScheduler:
                 now=now,
             )
         finally:
+            self._agent_runner.reset_cycle_state()
             self._analysis_lock.release()
 
     def run_reserved_analysis_cycle(
@@ -226,6 +227,7 @@ class TradingScheduler:
                 now=now,
             )
         finally:
+            self._agent_runner.reset_cycle_state()
             self._analysis_lock.release()
 
     def _run_analysis_cycle_locked(
@@ -292,6 +294,7 @@ class TradingScheduler:
                 )
 
             session.commit()
+            cycle_degraded_models: Set[str] = set()
 
             for idx, sym in enumerate(target_symbols):
                 if idx > 0 and outcomes and outcomes[-1].status != "SKIPPED":
@@ -310,6 +313,7 @@ class TradingScheduler:
                         indicators=indicators,
                         market_data=self._market_data,
                         now=now,
+                        degraded_models=cycle_degraded_models,
                     )
                     session.commit()
                     outcomes.append(outcome)

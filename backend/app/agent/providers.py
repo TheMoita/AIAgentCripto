@@ -1,16 +1,19 @@
 """Configurable LLMProvider interface with deterministic offline MockLLMProvider."""
 
 import json
+import logging
 import re
 import time
 from abc import ABC, abstractmethod
-from typing import Any, Callable, Dict, List, Optional, Sequence, Union
+from typing import Any, Callable, Collection, Dict, List, Optional, Sequence, Tuple, Union
 from urllib.parse import quote
 
 import httpx
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.config import Settings
+
+logger = logging.getLogger("uvicorn.error")
 
 SYSTEM_PROMPT = (
     "You are a Spot-only crypto market analysis assistant. "
@@ -126,9 +129,15 @@ def _handle_provider_exception(
 class LLMProviderError(Exception):
     """Raised when an LLM provider fails or times out."""
 
-    def __init__(self, message: str, model_name: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        model_name: Optional[str] = None,
+        degraded_models: Sequence[str] = (),
+    ) -> None:
         super().__init__(message)
         self.model_name = model_name
+        self.degraded_models = tuple(degraded_models)
 
 
 class LLMResponse(BaseModel):
@@ -144,6 +153,7 @@ class LLMResponse(BaseModel):
     output_tokens: Optional[int] = None
     thoughts_tokens: Optional[int] = None
     total_tokens: Optional[int] = None
+    degraded_models: List[str] = Field(default_factory=list)
 
 
 class LLMProvider(ABC):
@@ -157,6 +167,15 @@ class LLMProvider(ABC):
         self, system_prompt: str, context_payload: Dict[str, Any]
     ) -> LLMResponse:
         """Generate a raw JSON string signal from system prompt and sanitized context."""
+
+    def generate_signal_with_skips(
+        self,
+        system_prompt: str,
+        context_payload: Dict[str, Any],
+        skip_models: Optional[Collection[str]] = None,
+    ) -> LLMResponse:
+        """Generate a signal while optionally skipping cycle-degraded models."""
+        return self.generate_signal(system_prompt, context_payload)
 
 
 class MockLLMProvider(LLMProvider):
@@ -211,17 +230,17 @@ class MockLLMProvider(LLMProvider):
 
 
 class GeminiLLMProvider(LLMProvider):
-    """Google Gemini REST structured-output provider with backoff retries and fallback models."""
+    """Google Gemini REST structured-output provider with fast backoff retries and fallback models."""
 
     def __init__(
         self,
         api_key: Optional[str],
         model_name: str = "gemini-2.5-flash",
         fallback_models: Sequence[str] = (),
-        timeout_seconds: float = 90.0,
+        timeout_seconds: float = 25.0,
         max_output_tokens: int = 1024,
         thinking_budget: Optional[int] = None,
-        retry_delays: Sequence[float] = (3.0, 6.0),
+        retry_delays: Sequence[float] = (2.0,),
         sleep_fn: Callable[[float], None] = time.sleep,
         transport: Optional[httpx.BaseTransport] = None,
     ) -> None:
@@ -252,7 +271,7 @@ class GeminiLLMProvider(LLMProvider):
 
     @staticmethod
     def _is_transient_error(exc: Exception) -> bool:
-        if isinstance(exc, httpx.ReadTimeout):
+        if isinstance(exc, httpx.TimeoutException):
             return True
         if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (
             429,
@@ -261,13 +280,43 @@ class GeminiLLMProvider(LLMProvider):
             return True
         return False
 
+    def generate_signal_with_skips(
+        self,
+        system_prompt: str,
+        context_payload: Dict[str, Any],
+        skip_models: Optional[Collection[str]] = None,
+    ) -> LLMResponse:
+        return self.generate_signal(
+            system_prompt, context_payload, skip_models=skip_models
+        )
+
     def generate_signal(
-        self, system_prompt: str, context_payload: Dict[str, Any]
+        self,
+        system_prompt: str,
+        context_payload: Dict[str, Any],
+        skip_models: Optional[Collection[str]] = None,
     ) -> LLMResponse:
         if not self._api_key:
             raise LLMProviderError(
                 "LLM_API_KEY is required for GeminiLLMProvider.",
                 model_name=self.model_name,
+            )
+
+        symbol = str(context_payload.get("symbol", "UNKNOWN"))
+        skip_set = {
+            _normalize_gemini_model_name(item)
+            for item in (skip_models or ())
+            if item
+        }
+        active_chain = [m for m in self._model_chain if m not in skip_set]
+        if not active_chain:
+            active_chain = [self._model_chain[-1]]
+        elif skip_set:
+            logger.info(
+                "Skipping degraded Gemini models for symbol=%s: skipped=%s active_chain=%s",
+                symbol,
+                sorted(skip_set),
+                active_chain,
             )
 
         body = {
@@ -282,14 +331,16 @@ class GeminiLLMProvider(LLMProvider):
         }
         start = time.monotonic()
         last_error: Optional[LLMProviderError] = None
+        newly_degraded: List[str] = []
 
-        for candidate_model in self._model_chain:
+        for candidate_model in active_chain:
             url = (
                 "https://generativelanguage.googleapis.com/v1beta/models/"
                 f"{candidate_model}:generateContent"
             )
             max_attempts = 1 + len(self._retry_delays)
             for attempt in range(max_attempts):
+                attempt_start = time.monotonic()
                 try:
                     with httpx.Client(
                         timeout=self._timeout_seconds, transport=self._transport
@@ -317,7 +368,18 @@ class GeminiLLMProvider(LLMProvider):
                     )
                     usage = data.get("usageMetadata")
                     usage_dict = usage if isinstance(usage, dict) else {}
+                    attempt_latency_ms = max(
+                        0, int((time.monotonic() - attempt_start) * 1000)
+                    )
                     latency_ms = max(0, int((time.monotonic() - start) * 1000))
+                    logger.info(
+                        "Gemini call succeeded: symbol=%s model=%s attempt=%d/%d latency_ms=%d",
+                        symbol,
+                        candidate_model,
+                        attempt + 1,
+                        max_attempts,
+                        attempt_latency_ms,
+                    )
                     return LLMResponse(
                         raw_text=raw_text,
                         provider=self.provider_name,
@@ -327,8 +389,12 @@ class GeminiLLMProvider(LLMProvider):
                         output_tokens=_opt_int(usage_dict.get("candidatesTokenCount")),
                         thoughts_tokens=_opt_int(usage_dict.get("thoughtsTokenCount")),
                         total_tokens=_opt_int(usage_dict.get("totalTokenCount")),
+                        degraded_models=newly_degraded,
                     )
                 except Exception as exc:
+                    attempt_latency_ms = max(
+                        0, int((time.monotonic() - attempt_start) * 1000)
+                    )
                     provider_err = _handle_provider_exception(
                         provider_label="Gemini",
                         model_name=candidate_model,
@@ -340,14 +406,52 @@ class GeminiLLMProvider(LLMProvider):
                     last_error = provider_err
                     if self._is_transient_error(exc):
                         if attempt < len(self._retry_delays):
-                            self._sleep_fn(self._retry_delays[attempt])
+                            delay = self._retry_delays[attempt]
+                            logger.warning(
+                                "Gemini transient error (retrying): symbol=%s model=%s attempt=%d/%d latency_ms=%d retry_in=%.1fs error=%s",
+                                symbol,
+                                candidate_model,
+                                attempt + 1,
+                                max_attempts,
+                                attempt_latency_ms,
+                                delay,
+                                provider_err,
+                            )
+                            self._sleep_fn(delay)
                             continue
-                        # Retries exhausted on this model; advance to next fallback model
+                        if candidate_model not in newly_degraded:
+                            newly_degraded.append(candidate_model)
+                        logger.warning(
+                            "Gemini model degraded, failing over: symbol=%s model=%s attempt=%d/%d latency_ms=%d error=%s",
+                            symbol,
+                            candidate_model,
+                            attempt + 1,
+                            max_attempts,
+                            attempt_latency_ms,
+                            provider_err,
+                        )
                         break
-                    raise provider_err from exc
+                    logger.error(
+                        "Gemini non-transient failure: symbol=%s model=%s attempt=%d/%d latency_ms=%d error=%s",
+                        symbol,
+                        candidate_model,
+                        attempt + 1,
+                        max_attempts,
+                        attempt_latency_ms,
+                        provider_err,
+                    )
+                    raise LLMProviderError(
+                        str(provider_err),
+                        model_name=candidate_model,
+                        degraded_models=newly_degraded,
+                    ) from exc
 
         assert last_error is not None
-        raise last_error
+        raise LLMProviderError(
+            str(last_error),
+            model_name=last_error.model_name,
+            degraded_models=newly_degraded,
+        )
 
 
 class OpenAICompatibleLLMProvider(LLMProvider):

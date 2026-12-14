@@ -85,7 +85,7 @@ class Settings(BaseModel):
     llm_fallback_models: Tuple[str, ...] = ()
     llm_api_key: Optional[str] = Field(default=None)
     llm_base_url: Optional[str] = Field(default=None)
-    llm_timeout_seconds: float = Field(default=90.0, gt=0.0, le=300.0)
+    llm_timeout_seconds: float = Field(default=25.0, gt=0.0, le=300.0)
     llm_max_output_tokens: int = Field(default=1024, ge=64, le=65536)
     llm_thinking_budget: Optional[int] = Field(default=None, ge=0)
     llm_symbol_delay_seconds: float = Field(default=3.0, ge=0.0, le=60.0)
@@ -231,7 +231,7 @@ def load_settings(
         llm_fallback_models=_parse_model_list(source.get("LLM_FALLBACK_MODELS")),
         llm_api_key=source.get("LLM_API_KEY"),
         llm_base_url=source.get("LLM_BASE_URL"),
-        llm_timeout_seconds=float(source.get("LLM_TIMEOUT_SECONDS", "90")),
+        llm_timeout_seconds=float(source.get("LLM_TIMEOUT_SECONDS", "25")),
         llm_max_output_tokens=int(source.get("LLM_MAX_OUTPUT_TOKENS", "1024")),
         llm_thinking_budget=_parse_optional_int(source.get("LLM_THINKING_BUDGET")),
         llm_symbol_delay_seconds=float(source.get("LLM_SYMBOL_DELAY_SECONDS", "3")),
