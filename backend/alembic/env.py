@@ -6,14 +6,12 @@ from logging.config import fileConfig
 from pathlib import Path
 
 from alembic import context
-from dotenv import load_dotenv
+from dotenv import dotenv_values
 from sqlalchemy.engine.url import make_url
 
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
-
-load_dotenv(BACKEND_ROOT / ".env")
 
 from app.db.base import Base  # noqa: E402
 import app.db.models  # noqa: E402,F401
@@ -25,6 +23,10 @@ if config.config_file_name is not None:
     fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 env_database_url = os.getenv("DATABASE_URL")
+if not (env_database_url and env_database_url.strip()):
+    env_file = BACKEND_ROOT / ".env"
+    if env_file.is_file():
+        env_database_url = dotenv_values(env_file).get("DATABASE_URL")
 if env_database_url and env_database_url.strip():
     config.set_main_option("sqlalchemy.url", env_database_url.strip())
 

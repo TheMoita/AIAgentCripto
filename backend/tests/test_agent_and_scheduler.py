@@ -1001,6 +1001,8 @@ def test_load_settings_automatically_reads_backend_dotenv_with_env_override(
         encoding="utf-8",
     )
 
+    monkeypatch.delenv("TRADING_MODE", raising=False)
+    monkeypatch.delenv("SCHEDULER_ENABLED", raising=False)
     monkeypatch.delenv("LLM_PROVIDER", raising=False)
     monkeypatch.delenv("LLM_MODEL", raising=False)
     monkeypatch.delenv("LLM_API_KEY", raising=False)

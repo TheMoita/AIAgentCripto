@@ -1,0 +1,30 @@
+services:
+  caia-backend:
+    build: ./backend
+    container_name: caia-backend
+    restart: unless-stopped
+    env_file: ./backend/.env
+    environment:
+      TZ: ${TZ:-UTC}
+      DATABASE_URL: ${DOCKER_DATABASE_URL:-sqlite:////app/data/ai_agent_cripto.db}
+    ports:
+      - "${BIND_HOST:-0.0.0.0}:8000:8000"
+    volumes:
+      - ./backend/data:/app/data
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request, sys; r = urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5); sys.exit(0 if r.status == 200 else 1)",
+        ]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"

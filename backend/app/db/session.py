@@ -30,7 +30,7 @@ def create_db_engine(database_url: str) -> Engine:
         ensure_sqlite_parent_dir(database_url)
         engine = create_engine(
             database_url,
-            connect_args={"check_same_thread": False},
+            connect_args={"check_same_thread": False, "timeout": 5},
         )
 
         @event.listens_for(engine, "connect")
