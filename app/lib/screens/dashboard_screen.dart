@@ -139,6 +139,10 @@ class DashboardScreen extends StatelessWidget {
             config?.riskConfig.executionMode ??
             health?.executionMode ??
             'COPILOT';
+        final universeMode =
+            config?.riskConfig.universeMode ??
+            health?.universeMode ??
+            'WHITELIST';
         final unrealizedRaw = balance?.unrealizedPnlQuote;
         final unrealizedColor = isNegativeDecimal(unrealizedRaw)
             ? const Color(0xFFDC2626)
@@ -264,7 +268,15 @@ class DashboardScreen extends StatelessWidget {
                           ),
                           StatusBadge(
                             label: executionMode,
-                            color: const Color(0xFF7C3AED),
+                            color: executionMode == 'AUTONOMOUS'
+                                ? const Color(0xFFEA580C)
+                                : const Color(0xFF7C3AED),
+                          ),
+                          StatusBadge(
+                            label: universeMode == 'DYNAMIC_SCANNER'
+                                ? 'SCANNER'
+                                : 'WHITELIST',
+                            color: const Color(0xFF0284C7),
                           ),
                           StatusBadge(
                             label: killSwitchActive

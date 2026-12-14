@@ -20,6 +20,10 @@ class RiskConfigData {
     required this.minConfidence,
     required this.executionMode,
     required this.signalTtlMinutes,
+    this.slCooldownHours = 8,
+    this.universeMode = 'WHITELIST',
+    this.scannerMaxCandidates = 4,
+    this.scannerMinVolumeUsdt = '50000000',
     required this.killSwitch,
   });
 
@@ -36,6 +40,10 @@ class RiskConfigData {
   final String minConfidence;
   final String executionMode;
   final int signalTtlMinutes;
+  final int slCooldownHours;
+  final String universeMode;
+  final int scannerMaxCandidates;
+  final String scannerMinVolumeUsdt;
   final bool killSwitch;
 
   factory RiskConfigData.fromJson(Map<String, dynamic> json) {
@@ -55,6 +63,12 @@ class RiskConfigData {
       minConfidence: (json['min_confidence'] ?? '0.65').toString(),
       executionMode: (json['execution_mode'] ?? 'COPILOT').toString(),
       signalTtlMinutes: (json['signal_ttl_minutes'] as num?)?.toInt() ?? 30,
+      slCooldownHours: (json['sl_cooldown_hours'] as num?)?.toInt() ?? 8,
+      universeMode: (json['universe_mode'] ?? 'WHITELIST').toString(),
+      scannerMaxCandidates:
+          (json['scanner_max_candidates'] as num?)?.toInt() ?? 4,
+      scannerMinVolumeUsdt:
+          (json['scanner_min_volume_usdt'] ?? '50000000').toString(),
       killSwitch: json['kill_switch'] == true,
     );
   }

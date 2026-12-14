@@ -50,7 +50,8 @@ void main() {
         'trading_mode': 'PAPER',
         'market_type': 'SPOT',
         'exchange_id': 'binance',
-        'execution_mode': 'COPILOT',
+        'execution_mode': 'AUTONOMOUS',
+        'universe_mode': 'DYNAMIC_SCANNER',
         'kill_switch': false,
         'scheduler_enabled': false,
         'cycle_running': true,
@@ -59,6 +60,8 @@ void main() {
       });
       expect(health.isHealthy, isTrue);
       expect(health.tradingMode, 'PAPER');
+      expect(health.executionMode, 'AUTONOMOUS');
+      expect(health.universeMode, 'DYNAMIC_SCANNER');
       expect(health.cycleRunning, isTrue);
 
       final config = BotConfig.fromJson({
@@ -78,12 +81,20 @@ void main() {
           'max_daily_drawdown_pct': '0.03',
           'symbol_cooldown_minutes': 240,
           'min_confidence': '0.65',
-          'execution_mode': 'COPILOT',
+          'execution_mode': 'AUTONOMOUS',
           'signal_ttl_minutes': 30,
+          'sl_cooldown_hours': 8,
+          'universe_mode': 'DYNAMIC_SCANNER',
+          'scanner_max_candidates': 4,
+          'scanner_min_volume_usdt': '50000000',
           'kill_switch': false,
         },
       });
       expect(config.cycleRunning, isTrue);
+      expect(config.riskConfig.executionMode, 'AUTONOMOUS');
+      expect(config.riskConfig.slCooldownHours, 8);
+      expect(config.riskConfig.universeMode, 'DYNAMIC_SCANNER');
+      expect(config.riskConfig.scannerMaxCandidates, 4);
       expect(config.riskConfig.pairWhitelist, ['BTC/USDT', 'ETH/USDT']);
       expect(config.riskConfig.maxPositionSizePct, '0.10000000');
 
@@ -250,6 +261,29 @@ void main() {
 
       final second = await client.postJson('/api/v1/agent/run-cycle', body: const {});
       expect(AgentCycleTriggerResult.fromJson(second).isAlreadyRunning, isTrue);
+    });
+
+    test('putJson sends PUT request with Bearer auth header', () async {
+      late String capturedMethod;
+      late Map<String, String> capturedHeaders;
+      final client = ApiClient(
+        bearerToken: 'secret-token',
+        httpClient: MockClient((request) async {
+          capturedMethod = request.method;
+          capturedHeaders = request.headers;
+          return http.Response(
+            jsonEncode({'trading_mode': 'PAPER', 'risk_config': {}}),
+            200,
+          );
+        }),
+      );
+
+      await client.putJson(
+        '/api/v1/config',
+        body: {'execution_mode': 'AUTONOMOUS'},
+      );
+      expect(capturedMethod, 'PUT');
+      expect(capturedHeaders['Authorization'], 'Bearer secret-token');
     });
 
     test('maps 401, 409, 503 and network errors to typed exceptions', () async {

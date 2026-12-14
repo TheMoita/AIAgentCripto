@@ -69,6 +69,12 @@ class Settings(BaseModel):
     min_confidence: Decimal = Field(default=Decimal("0.65"))
     execution_mode: Literal["COPILOT", "AUTONOMOUS"] = "COPILOT"
     signal_ttl_minutes: int = Field(default=30, ge=1)
+    sl_cooldown_hours: int = Field(default=8, ge=0)
+    universe_mode: Literal["WHITELIST", "DYNAMIC_SCANNER"] = "WHITELIST"
+    scanner_max_candidates: int = Field(default=4, ge=1, le=20)
+    scanner_min_volume_usdt: Decimal = Field(
+        default=Decimal("50000000"), gt=Decimal("0")
+    )
     kill_switch: bool = False
 
     paper_initial_balance_usdt: Decimal = Field(
@@ -93,7 +99,7 @@ class Settings(BaseModel):
     analysis_timeframe: str = Field(default="4h", min_length=1)
 
     scheduler_enabled: bool = False
-    monitor_interval_seconds: int = Field(default=60, ge=5)
+    monitor_interval_seconds: int = Field(default=120, ge=5)
     analysis_interval_seconds: int = Field(default=14400, ge=60)
 
     database_url: str = Field(
@@ -132,6 +138,16 @@ class Settings(BaseModel):
         if normalized not in ("COPILOT", "AUTONOMOUS"):
             raise ValueError(
                 f"Invalid EXECUTION_MODE '{value}'. Allowed modes: COPILOT, AUTONOMOUS."
+            )
+        return normalized
+
+    @field_validator("universe_mode", mode="before")
+    @classmethod
+    def normalize_universe_mode(cls, value: str) -> str:
+        normalized = str(value).strip().upper()
+        if normalized not in ("WHITELIST", "DYNAMIC_SCANNER"):
+            raise ValueError(
+                f"Invalid UNIVERSE_MODE '{value}'. Allowed modes: WHITELIST, DYNAMIC_SCANNER."
             )
         return normalized
 
@@ -177,6 +193,10 @@ class Settings(BaseModel):
             min_confidence=self.min_confidence,
             execution_mode=self.execution_mode,
             signal_ttl_minutes=self.signal_ttl_minutes,
+            sl_cooldown_hours=self.sl_cooldown_hours,
+            universe_mode=self.universe_mode,
+            scanner_max_candidates=self.scanner_max_candidates,
+            scanner_min_volume_usdt=self.scanner_min_volume_usdt,
             kill_switch=self.kill_switch,
         )
 
@@ -217,6 +237,12 @@ def load_settings(
         min_confidence=Decimal(source.get("MIN_CONFIDENCE", "0.65")),
         execution_mode=source.get("EXECUTION_MODE", "COPILOT"),
         signal_ttl_minutes=int(source.get("SIGNAL_TTL_MINUTES", "30")),
+        sl_cooldown_hours=int(source.get("SL_COOLDOWN_HOURS", "8")),
+        universe_mode=source.get("UNIVERSE_MODE", "WHITELIST"),
+        scanner_max_candidates=int(source.get("SCANNER_MAX_CANDIDATES", "4")),
+        scanner_min_volume_usdt=Decimal(
+            source.get("SCANNER_MIN_VOLUME_USDT", "50000000")
+        ),
         kill_switch=_parse_bool(source.get("KILL_SWITCH"), default=False),
         paper_initial_balance_usdt=Decimal(
             source.get("PAPER_INITIAL_BALANCE_USDT", "1000.00000000")
@@ -238,7 +264,7 @@ def load_settings(
         max_daily_llm_calls=int(source.get("MAX_DAILY_LLM_CALLS", "30")),
         analysis_timeframe=source.get("ANALYSIS_TIMEFRAME", "4h").strip(),
         scheduler_enabled=_parse_bool(source.get("SCHEDULER_ENABLED"), default=False),
-        monitor_interval_seconds=int(source.get("MONITOR_INTERVAL_SECONDS", "60")),
+        monitor_interval_seconds=int(source.get("MONITOR_INTERVAL_SECONDS", "120")),
         analysis_interval_seconds=int(
             source.get("ANALYSIS_INTERVAL_SECONDS", "14400")
         ),

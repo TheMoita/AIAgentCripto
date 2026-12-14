@@ -90,6 +90,21 @@ class BotConfigRow(Base):
         CheckConstraint(
             "signal_ttl_minutes >= 1", name="ck_bot_config_signal_ttl_minutes"
         ),
+        CheckConstraint(
+            "sl_cooldown_hours >= 0", name="ck_bot_config_sl_cooldown_hours"
+        ),
+        CheckConstraint(
+            "universe_mode IN ('WHITELIST', 'DYNAMIC_SCANNER')",
+            name="ck_bot_config_universe_mode",
+        ),
+        CheckConstraint(
+            "scanner_max_candidates >= 1 AND scanner_max_candidates <= 20",
+            name="ck_bot_config_scanner_max_candidates",
+        ),
+        CheckConstraint(
+            "scanner_min_volume_usdt > 0",
+            name="ck_bot_config_scanner_min_volume_usdt",
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_new_uuid)
@@ -144,6 +159,18 @@ class BotConfigRow(Base):
     )
     signal_ttl_minutes: Mapped[int] = mapped_column(
         Integer, nullable=False, default=30
+    )
+    sl_cooldown_hours: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=8
+    )
+    universe_mode: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="WHITELIST"
+    )
+    scanner_max_candidates: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=4
+    )
+    scanner_min_volume_usdt: Mapped[Decimal] = mapped_column(
+        Numeric(20, 8), nullable=False, default=Decimal("50000000.00000000")
     )
     kill_switch: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     kill_switch_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)

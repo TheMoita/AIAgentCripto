@@ -9,6 +9,14 @@ abstract class TradingApiService {
 
   Future<HealthStatus> getHealth();
   Future<BotConfig> getConfig();
+  Future<BotConfig> updateConfig({
+    List<String>? pairWhitelist,
+    String? executionMode,
+    String? universeMode,
+    int? maxOpenPositions,
+    int? slCooldownHours,
+    int? scannerMaxCandidates,
+  });
   Future<BotConfig> setKillSwitch({required bool enabled, String? reason});
   Future<PortfolioSummary> getPortfolio();
   Future<PaginatedSignals> getSignals({
@@ -46,6 +54,27 @@ class HttpTradingApiService implements TradingApiService {
   @override
   Future<BotConfig> getConfig() async {
     final json = await _apiClient.getJson('/api/v1/config');
+    return BotConfig.fromJson(json);
+  }
+
+  @override
+  Future<BotConfig> updateConfig({
+    List<String>? pairWhitelist,
+    String? executionMode,
+    String? universeMode,
+    int? maxOpenPositions,
+    int? slCooldownHours,
+    int? scannerMaxCandidates,
+  }) async {
+    final payload = <String, dynamic>{
+      'pair_whitelist': ?pairWhitelist,
+      'execution_mode': ?executionMode,
+      'universe_mode': ?universeMode,
+      'max_open_positions': ?maxOpenPositions,
+      'sl_cooldown_hours': ?slCooldownHours,
+      'scanner_max_candidates': ?scannerMaxCandidates,
+    };
+    final json = await _apiClient.putJson('/api/v1/config', body: payload);
     return BotConfig.fromJson(json);
   }
 

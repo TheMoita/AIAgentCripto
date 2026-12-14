@@ -104,6 +104,10 @@ def test_alembic_upgrade_downgrade_and_phase2_seeds(
             assert Decimal(seeded.min_confidence) == Decimal("0.65")
             assert seeded.execution_mode == "COPILOT"
             assert seeded.signal_ttl_minutes == 30
+            assert seeded.sl_cooldown_hours == 8
+            assert seeded.universe_mode == "WHITELIST"
+            assert seeded.scanner_max_candidates == 4
+            assert Decimal(seeded.scanner_min_volume_usdt) == Decimal("50000000")
             assert seeded.kill_switch is False
 
             paper_rows = session.scalars(select(PaperAccountRow)).all()
@@ -116,6 +120,19 @@ def test_alembic_upgrade_downgrade_and_phase2_seeds(
             )
     finally:
         engine.dispose()
+
+    command.downgrade(cfg, "0004_agent_run_tokens")
+    engine_phase4 = create_db_engine(db_url)
+    try:
+        bot_cols_p4 = {
+            col["name"] for col in inspect(engine_phase4).get_columns("bot_config")
+        }
+        assert "sl_cooldown_hours" not in bot_cols_p4
+        assert "universe_mode" not in bot_cols_p4
+        assert "scanner_max_candidates" not in bot_cols_p4
+        assert "scanner_min_volume_usdt" not in bot_cols_p4
+    finally:
+        engine_phase4.dispose()
 
     command.downgrade(cfg, "0003_phase3_agent_audit")
     engine_phase3 = create_db_engine(db_url)

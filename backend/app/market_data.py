@@ -208,19 +208,45 @@ class MarketDataProvider:
         )
         return self._exchange
 
-    def _require_whitelisted(self, symbol: str) -> str:
+    def update_whitelist(self, whitelist_symbols: Iterable[str]) -> None:
+        """Update the enforced Spot whitelist at runtime after config edits."""
+        normalized_whitelist: FrozenSet[str] = frozenset(
+            _normalize_symbol(symbol) for symbol in whitelist_symbols
+        )
+        if not normalized_whitelist:
+            raise ValueError("whitelist_symbols must contain at least one symbol.")
+        self.whitelist_symbols = normalized_whitelist
+
+    def _require_valid_spot_symbol(
+        self, symbol: str, allow_dynamic: bool = False
+    ) -> str:
         normalized = _normalize_symbol(symbol)
-        if normalized not in self.whitelist_symbols:
+        if ":" in normalized:
+            raise ValueError(
+                f"Symbol '{normalized}' is not a Spot pair (settlement suffix ':' forbidden)."
+            )
+        if not allow_dynamic and normalized not in self.whitelist_symbols:
             raise ValueError(
                 f"Symbol '{normalized}' is not in MarketDataProvider whitelist."
             )
         return normalized
 
+    def fetch_tickers(self) -> Any:
+        """Fetch public Spot tickers map from ccxt."""
+        exchange = self._get_exchange()
+        return exchange.fetch_tickers()
+
     def fetch_ohlcv(
-        self, symbol: str, timeframe: str = "4h", limit: int = 100
+        self,
+        symbol: str,
+        timeframe: str = "4h",
+        limit: int = 100,
+        allow_dynamic: bool = False,
     ) -> List[Candle]:
-        """Fetch Spot OHLCV candles for a whitelisted symbol."""
-        normalized = self._require_whitelisted(symbol)
+        """Fetch Spot OHLCV candles for a whitelisted or approved dynamic symbol."""
+        normalized = self._require_valid_spot_symbol(
+            symbol, allow_dynamic=allow_dynamic
+        )
         exchange = self._get_exchange()
         raw_candles = exchange.fetch_ohlcv(normalized, timeframe=timeframe, limit=limit)
         candles: List[Candle] = []
@@ -237,9 +263,13 @@ class MarketDataProvider:
             )
         return candles
 
-    def fetch_ticker(self, symbol: str) -> TickerQuote:
-        """Fetch Spot ticker (bid/ask/last) for a whitelisted symbol."""
-        normalized = self._require_whitelisted(symbol)
+    def fetch_ticker(
+        self, symbol: str, allow_dynamic: bool = False
+    ) -> TickerQuote:
+        """Fetch Spot ticker (bid/ask/last) for a whitelisted or approved dynamic symbol."""
+        normalized = self._require_valid_spot_symbol(
+            symbol, allow_dynamic=allow_dynamic
+        )
         exchange = self._get_exchange()
         raw = exchange.fetch_ticker(normalized)
         last_raw = raw.get("last") or raw.get("close") or raw.get("bid") or raw.get("ask")

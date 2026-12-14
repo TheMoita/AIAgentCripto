@@ -2,13 +2,13 @@
 
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
-from typing import Dict, Optional, Tuple
+from typing import Collection, Dict, Optional, Tuple
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.config import Settings
-from app.db.models import BotConfigRow, OrderRow, SignalRow
+from app.db.models import BotConfigRow, OrderRow, PaperPositionRow, SignalRow
 from app.db.session import ensure_bot_config
 from app.execution.base import BrokerExecutionError, ExecutionResult, OrderRequest
 from app.execution.paper_broker import PaperBroker
@@ -19,6 +19,7 @@ from app.models import (
     RiskDecision,
     SignalStatus,
     TradeSignal,
+    _normalize_symbol,
 )
 from app.risk_engine import RiskEngine
 
@@ -100,6 +101,10 @@ def bot_config_to_risk_config(row: BotConfigRow) -> RiskConfig:
         min_confidence=Decimal(row.min_confidence),
         execution_mode=row.execution_mode,  # type: ignore[arg-type]
         signal_ttl_minutes=row.signal_ttl_minutes,
+        sl_cooldown_hours=row.sl_cooldown_hours,
+        universe_mode=row.universe_mode,  # type: ignore[arg-type]
+        scanner_max_candidates=row.scanner_max_candidates,
+        scanner_min_volume_usdt=Decimal(row.scanner_min_volume_usdt),
         kill_switch=bool(row.kill_switch),
     )
 
@@ -133,6 +138,40 @@ def build_portfolio_state(
         if ts is not None:
             last_order_timestamps[symbol] = _ensure_utc(ts)
 
+    last_stop_loss_timestamps: Dict[str, datetime] = {}
+    sl_orders = session.execute(
+        select(
+            OrderRow.symbol,
+            func.max(func.coalesce(OrderRow.filled_at, OrderRow.created_at)),
+        )
+        .where(
+            OrderRow.status == "FILLED",
+            OrderRow.trigger_source == "STOP_LOSS",
+        )
+        .group_by(OrderRow.symbol)
+    ).all()
+    for symbol, ts in sl_orders:
+        if ts is not None:
+            last_stop_loss_timestamps[symbol] = _ensure_utc(ts)
+
+    sl_positions = session.execute(
+        select(
+            PaperPositionRow.symbol,
+            func.max(func.coalesce(PaperPositionRow.closed_at, PaperPositionRow.updated_at)),
+        )
+        .where(
+            PaperPositionRow.status == "CLOSED",
+            PaperPositionRow.close_reason == "STOP_LOSS",
+        )
+        .group_by(PaperPositionRow.symbol)
+    ).all()
+    for symbol, ts in sl_positions:
+        if ts is not None:
+            utc_ts = _ensure_utc(ts)
+            existing = last_stop_loss_timestamps.get(symbol)
+            if existing is None or utc_ts > existing:
+                last_stop_loss_timestamps[symbol] = utc_ts
+
     return PortfolioState(
         total_equity_quote=balance.total_equity_quote,
         available_quote_balance=balance.available_quote_balance,
@@ -140,6 +179,7 @@ def build_portfolio_state(
         open_positions_quote=open_positions_quote,
         open_positions_count=len(open_positions_quote),
         last_order_timestamps=last_order_timestamps,
+        last_stop_loss_timestamps=last_stop_loss_timestamps,
     )
 
 
@@ -148,6 +188,7 @@ def _resolve_ticker(
     explicit_ticker: Optional[TickerQuote],
     market_data: Optional[MarketDataProvider],
     fallback_price: Optional[Decimal] = None,
+    allow_dynamic: bool = False,
 ) -> Optional[TickerQuote]:
     if explicit_ticker is not None:
         if explicit_ticker.symbol != symbol:
@@ -155,8 +196,10 @@ def _resolve_ticker(
                 f"Ticker symbol '{explicit_ticker.symbol}' does not match '{symbol}'."
             )
         return explicit_ticker
-    if market_data is not None and symbol in market_data.whitelist_symbols:
-        return market_data.fetch_ticker(symbol)
+    if market_data is not None and (
+        allow_dynamic or symbol in market_data.whitelist_symbols
+    ):
+        return market_data.fetch_ticker(symbol, allow_dynamic=allow_dynamic)
     if fallback_price is not None and fallback_price > Decimal("0"):
         return TickerQuote(
             symbol=symbol,
@@ -216,13 +259,24 @@ def _execute_signal_order(
             )
             signal_row.take_profit_price = tp_price
 
+    order_notional: Optional[Decimal] = None
+    if signal_row.action == "BUY":
+        order_notional = (
+            approved_notional if approved_notional > Decimal("0") else None
+        )
+    elif signal_row.requested_notional_quote is not None or (
+        signal_row.requested_size_pct is not None
+        and Decimal(signal_row.requested_size_pct) < Decimal("1")
+    ):
+        order_notional = (
+            approved_notional if approved_notional > Decimal("0") else None
+        )
+
     order_request = OrderRequest(
         symbol=signal_row.symbol,
         side=signal_row.action,  # type: ignore[arg-type]
         order_type="MARKET",
-        notional_quote=(
-            approved_notional if approved_notional > Decimal("0") else None
-        ),
+        notional_quote=order_notional,
         stop_loss_price=sl_price,
         take_profit_price=tp_price,
         signal_id=signal_row.id,
@@ -251,17 +305,34 @@ def submit_paper_signal(
     auto_execute: bool = False,
     model_name: Optional[str] = None,
     now: Optional[datetime] = None,
+    allowed_symbols: Optional[Collection[str]] = None,
 ) -> Tuple[SignalRow, RiskDecision, Optional[ExecutionResult], Optional[str]]:
     """Persist a signal, run deterministic RiskEngine, and execute or queue for Copilot."""
     eval_now = _ensure_utc(now or _utcnow())
     bot_config = ensure_bot_config(session, settings)
     risk_config = bot_config_to_risk_config(bot_config)
 
+    effective_risk_config = risk_config
+    allow_dynamic = False
+    if bot_config.universe_mode == "DYNAMIC_SCANNER" and allowed_symbols is not None:
+        dynamic_universe = frozenset(risk_config.pair_whitelist) | frozenset(
+            _normalize_symbol(sym) for sym in allowed_symbols
+        )
+        effective_risk_config = risk_config.model_copy(
+            update={"pair_whitelist": dynamic_universe}
+        )
+        allow_dynamic = signal.symbol in dynamic_universe
+
     resolved_ticker: Optional[TickerQuote] = None
     if ticker is not None:
         resolved_ticker = _resolve_ticker(signal.symbol, ticker, None)
-    elif signal.symbol in risk_config.pair_whitelist and market_data is not None:
-        resolved_ticker = _resolve_ticker(signal.symbol, None, market_data)
+    elif signal.symbol in effective_risk_config.pair_whitelist and market_data is not None:
+        resolved_ticker = _resolve_ticker(
+            signal.symbol,
+            None,
+            market_data,
+            allow_dynamic=allow_dynamic,
+        )
 
     reference_price = signal.entry_price
     if reference_price is None and resolved_ticker is not None:
@@ -297,7 +368,9 @@ def submit_paper_signal(
 
     tickers_map = {resolved_ticker.symbol: resolved_ticker} if resolved_ticker else {}
     portfolio = build_portfolio_state(session, broker, tickers=tickers_map)
-    decision = RiskEngine(risk_config).evaluate(signal, portfolio, now=eval_now)
+    decision = RiskEngine(effective_risk_config).evaluate(
+        signal, portfolio, now=eval_now
+    )
 
     if decision.should_trigger_kill_switch and not bot_config.kill_switch:
         bot_config.kill_switch = True
@@ -344,6 +417,7 @@ def submit_paper_signal(
         None,
         market_data,
         fallback_price=reference_price,
+        allow_dynamic=allow_dynamic,
     )
     if exec_ticker is None:
         signal_row.status = SignalStatus.EXECUTION_FAILED.value
@@ -398,12 +472,22 @@ def approve_signal(
 
     bot_config = ensure_bot_config(session, settings)
     risk_config = bot_config_to_risk_config(bot_config)
+    allow_dynamic = bot_config.universe_mode == "DYNAMIC_SCANNER"
+    effective_risk_config = risk_config
+    if allow_dynamic:
+        effective_risk_config = risk_config.model_copy(
+            update={
+                "pair_whitelist": frozenset(risk_config.pair_whitelist)
+                | frozenset({signal_row.symbol})
+            }
+        )
 
     exec_ticker = _resolve_ticker(
         signal_row.symbol,
         ticker,
         market_data,
         fallback_price=signal_row.reference_price or signal_row.entry_price,
+        allow_dynamic=allow_dynamic,
     )
     if exec_ticker is not None:
         ref_price_raw = signal_row.reference_price or signal_row.entry_price
@@ -429,7 +513,9 @@ def approve_signal(
     portfolio = build_portfolio_state(session, broker, tickers=tickers_map)
 
     trade_signal = TradeSignal.model_validate(signal_row.raw_ai_payload)
-    decision = RiskEngine(risk_config).evaluate(trade_signal, portfolio, now=eval_now)
+    decision = RiskEngine(effective_risk_config).evaluate(
+        trade_signal, portfolio, now=eval_now
+    )
     signal_row.evaluated_at = eval_now
     signal_row.risk_evaluation = decision.model_dump(mode="json")
 

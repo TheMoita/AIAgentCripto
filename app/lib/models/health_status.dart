@@ -5,6 +5,7 @@ class HealthStatus {
     required this.marketType,
     required this.exchangeId,
     required this.executionMode,
+    this.universeMode = 'WHITELIST',
     required this.killSwitch,
     required this.schedulerEnabled,
     this.cycleRunning = false,
@@ -17,6 +18,7 @@ class HealthStatus {
   final String marketType;
   final String exchangeId;
   final String executionMode;
+  final String universeMode;
   final bool killSwitch;
   final bool schedulerEnabled;
   final bool cycleRunning;
@@ -32,6 +34,7 @@ class HealthStatus {
       marketType: (json['market_type'] ?? 'SPOT').toString(),
       exchangeId: (json['exchange_id'] ?? 'binance').toString(),
       executionMode: (json['execution_mode'] ?? 'COPILOT').toString(),
+      universeMode: (json['universe_mode'] ?? 'WHITELIST').toString(),
       killSwitch: json['kill_switch'] == true,
       schedulerEnabled: json['scheduler_enabled'] == true,
       cycleRunning: json['cycle_running'] == true,

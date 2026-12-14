@@ -81,6 +81,10 @@ def ensure_bot_config(session: Session, settings: "Settings") -> BotConfigRow:
         min_confidence=settings.min_confidence,
         execution_mode=settings.execution_mode,
         signal_ttl_minutes=settings.signal_ttl_minutes,
+        sl_cooldown_hours=settings.sl_cooldown_hours,
+        universe_mode=settings.universe_mode,
+        scanner_max_candidates=settings.scanner_max_candidates,
+        scanner_min_volume_usdt=settings.scanner_min_volume_usdt,
         kill_switch=settings.kill_switch,
         updated_by="auto_seed",
     )

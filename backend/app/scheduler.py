@@ -6,14 +6,16 @@ from datetime import datetime, timezone
 from typing import Dict, List, Optional, Set
 
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import select
 from sqlalchemy.orm import sessionmaker
 
 from app.agent.runner import AgentRunOutcome, TradingAgentRunner
 from app.config import Settings
-from app.db.models import AgentRunRow
+from app.db.models import AgentRunRow, PaperPositionRow
 from app.db.session import ensure_bot_config
 from app.execution.base import MarkToMarketReport
 from app.execution.paper_broker import PaperBroker
+from app.market.scanner import DynamicMarketScanner
 from app.market_data import MarketDataProvider, TickerQuote, compute_indicators
 from app.models import _normalize_symbol
 from app.services.trading_service import expire_stale_signals
@@ -56,12 +58,14 @@ class TradingScheduler:
         broker: PaperBroker,
         market_data: MarketDataProvider,
         agent_runner: TradingAgentRunner,
+        scanner: Optional[DynamicMarketScanner] = None,
     ) -> None:
         self._settings = settings
         self._session_factory = session_factory
         self._broker = broker
         self._market_data = market_data
         self._agent_runner = agent_runner
+        self._scanner = scanner or DynamicMarketScanner(market_data)
 
         self._monitor_lock = threading.Lock()
         self._analysis_lock = threading.Lock()
@@ -77,15 +81,26 @@ class TradingScheduler:
         return self._analysis_lock.locked()
 
     def validate_analysis_symbol(self, symbol: Optional[str]) -> Optional[str]:
-        """Validate requested symbol against bot_config whitelist before background scheduling."""
+        """Validate requested symbol against bot_config universe before background scheduling."""
         if symbol is None:
             return None
         with self._session_factory() as session:
             bot_config = ensure_bot_config(session, self._settings)
             whitelist = [_normalize_symbol(item) for item in bot_config.pair_whitelist]
+            open_pos_syms = {
+                _normalize_symbol(sym)
+                for sym in session.scalars(
+                    select(PaperPositionRow.symbol).where(
+                        PaperPositionRow.status == "OPEN"
+                    )
+                ).all()
+            }
+            is_dynamic = bot_config.universe_mode == "DYNAMIC_SCANNER"
             session.commit()
         norm_symbol = _normalize_symbol(symbol)
-        if norm_symbol not in whitelist:
+        if ":" in norm_symbol:
+            raise ValueError(f"Symbol '{norm_symbol}' is not a valid Spot pair.")
+        if not is_dynamic and norm_symbol not in whitelist and norm_symbol not in open_pos_syms:
             raise ValueError(
                 f"Symbol '{norm_symbol}' is not in bot_config pair_whitelist."
             )
@@ -163,11 +178,26 @@ class TradingScheduler:
                         for sym, quote in tickers_override.items()
                     }
                 else:
+                    whitelist_syms = {
+                        _normalize_symbol(raw_symbol)
+                        for raw_symbol in bot_config.pair_whitelist
+                    }
+                    open_pos_syms = {
+                        _normalize_symbol(sym)
+                        for sym in session.scalars(
+                            select(PaperPositionRow.symbol).where(
+                                PaperPositionRow.status == "OPEN"
+                            )
+                        ).all()
+                    }
+                    all_syms = sorted(whitelist_syms | open_pos_syms)
                     tickers = {}
-                    for raw_symbol in bot_config.pair_whitelist:
-                        sym = _normalize_symbol(raw_symbol)
+                    for sym in all_syms:
                         try:
-                            tickers[sym] = self._market_data.fetch_ticker(sym)
+                            tickers[sym] = self._market_data.fetch_ticker(
+                                sym,
+                                allow_dynamic=(sym not in whitelist_syms),
+                            )
                         except Exception:
                             logger.warning(
                                 "monitor_job failed fetching ticker for '%s'; skipping symbol.",
@@ -243,16 +273,37 @@ class TradingScheduler:
             whitelist = [
                 _normalize_symbol(item) for item in bot_config.pair_whitelist
             ]
+            open_pos_syms = list(
+                dict.fromkeys(
+                    _normalize_symbol(sym)
+                    for sym in session.scalars(
+                        select(PaperPositionRow.symbol).where(
+                            PaperPositionRow.status == "OPEN"
+                        )
+                    ).all()
+                )
+            )
+            open_pos_set = set(open_pos_syms)
+            is_dynamic_mode = bot_config.universe_mode == "DYNAMIC_SCANNER"
 
             if symbol is not None:
                 norm_symbol = _normalize_symbol(symbol)
-                if norm_symbol not in whitelist:
+                if (
+                    not is_dynamic_mode
+                    and norm_symbol not in whitelist
+                    and norm_symbol not in open_pos_set
+                ):
                     raise ValueError(
                         f"Symbol '{norm_symbol}' is not in bot_config pair_whitelist."
                     )
                 target_symbols = [norm_symbol]
             else:
-                target_symbols = whitelist
+                selection = self._scanner.select_universe(
+                    bot_config=bot_config,
+                    open_position_symbols=open_pos_syms,
+                    timeframe=target_timeframe,
+                )
+                target_symbols = selection.symbols
 
             outcomes: List[AgentRunOutcome] = []
 
@@ -299,11 +350,19 @@ class TradingScheduler:
             for idx, sym in enumerate(target_symbols):
                 if idx > 0 and outcomes and outcomes[-1].status != "SKIPPED":
                     self._agent_runner.pause_between_symbols()
+                allow_dynamic_sym = (
+                    is_dynamic_mode or sym in open_pos_set or sym not in whitelist
+                )
                 try:
                     candles = self._market_data.fetch_ohlcv(
-                        sym, timeframe=target_timeframe, limit=100
+                        sym,
+                        timeframe=target_timeframe,
+                        limit=100,
+                        allow_dynamic=allow_dynamic_sym,
                     )
-                    ticker = self._market_data.fetch_ticker(sym)
+                    ticker = self._market_data.fetch_ticker(
+                        sym, allow_dynamic=allow_dynamic_sym
+                    )
                     indicators = compute_indicators(candles)
                     outcome = self._agent_runner.run_for_symbol(
                         session=session,
@@ -314,6 +373,7 @@ class TradingScheduler:
                         market_data=self._market_data,
                         now=now,
                         degraded_models=cycle_degraded_models,
+                        allowed_symbols=target_symbols,
                     )
                     session.commit()
                     outcomes.append(outcome)

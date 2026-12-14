@@ -18,12 +18,14 @@ class HomeShell extends StatefulWidget {
 class _HomeShellState extends State<HomeShell> {
   int _currentIndex = 0;
 
-  static const _titles = [
-    'Dashboard',
-    'Sinais · Copiloto',
-    'Portfólio & Auditoria',
-    'Definições',
-  ];
+  String _titleForIndex(int index, String executionMode) {
+    return switch (index) {
+      0 => 'Dashboard',
+      1 => executionMode == 'AUTONOMOUS' ? 'Sinais · Autónomo' : 'Sinais · Copiloto',
+      2 => 'Portfólio & Auditoria',
+      _ => 'Definições',
+    };
+  }
 
   void _openSettings() {
     setState(() {
@@ -37,6 +39,10 @@ class _HomeShellState extends State<HomeShell> {
       listenable: widget.controller,
       builder: (context, _) {
         final pendingCount = widget.controller.pendingSignals.length;
+        final executionMode =
+            widget.controller.botConfig?.riskConfig.executionMode ??
+            widget.controller.health?.executionMode ??
+            'COPILOT';
         final pages = [
           DashboardScreen(
             controller: widget.controller,
@@ -55,7 +61,7 @@ class _HomeShellState extends State<HomeShell> {
 
         return Scaffold(
           appBar: AppBar(
-            title: Text(_titles[_currentIndex]),
+            title: Text(_titleForIndex(_currentIndex, executionMode)),
             centerTitle: false,
             automaticallyImplyLeading: false,
           ),

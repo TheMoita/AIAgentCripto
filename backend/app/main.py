@@ -8,7 +8,7 @@ from typing import Any, AsyncIterator, Dict, List, Literal, Optional
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import func, select
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
@@ -22,7 +22,7 @@ from app.db.session import create_db_engine, create_session_factory, ensure_bot_
 from app.execution.base import BalanceSnapshot, ExecutionResult, OpenPositionView, UtcDateTime
 from app.execution.paper_broker import PaperBroker
 from app.market_data import MarketDataProvider, TickerQuote
-from app.models import PortfolioState, RiskConfig, RiskDecision, TradeSignal
+from app.models import PortfolioState, RiskConfig, RiskDecision, TradeSignal, _normalize_symbol
 from app.risk_engine import RiskEngine
 from app.scheduler import AnalysisCycleResult, MonitorCycleResult, TradingScheduler
 from app.services.trading_service import (
@@ -64,6 +64,55 @@ class KillSwitchRequest(BaseModel):
 
     enabled: bool
     reason: Optional[str] = None
+
+
+class ConfigUpdateRequest(BaseModel):
+    """Editable bot_config parameters updated from Flutter Settings / API."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    pair_whitelist: Optional[List[str]] = None
+    execution_mode: Optional[Literal["COPILOT", "AUTONOMOUS"]] = None
+    universe_mode: Optional[Literal["WHITELIST", "DYNAMIC_SCANNER"]] = None
+    max_open_positions: Optional[int] = Field(default=None, ge=1, le=20)
+    sl_cooldown_hours: Optional[int] = Field(default=None, ge=0, le=168)
+    scanner_max_candidates: Optional[int] = Field(default=None, ge=1, le=20)
+    scanner_min_volume_usdt: Optional[Decimal] = Field(default=None, gt=Decimal("0"))
+
+    @field_validator("pair_whitelist")
+    @classmethod
+    def validate_pair_whitelist(cls, value: Optional[List[str]]) -> Optional[List[str]]:
+        if value is None:
+            return None
+        normalized: List[str] = []
+        seen = set()
+        for raw in value:
+            sym = _normalize_symbol(raw)
+            base, quote = sym.split("/")
+            if ":" in sym or quote != "USDT" or not base:
+                raise ValueError(
+                    f"Invalid Spot USDT pair '{raw}'. Expected format like 'BTC/USDT'."
+                )
+            if sym not in seen:
+                seen.add(sym)
+                normalized.append(sym)
+        if not normalized:
+            raise ValueError("pair_whitelist must contain at least one Spot USDT pair.")
+        return normalized
+
+    @field_validator("execution_mode", mode="before")
+    @classmethod
+    def normalize_execution_mode(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        return str(value).strip().upper()
+
+    @field_validator("universe_mode", mode="before")
+    @classmethod
+    def normalize_universe_mode(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        return str(value).strip().upper()
 
 
 class SnapshotView(BaseModel):
@@ -427,12 +476,14 @@ def create_app(
     def health() -> Dict[str, Any]:
         live_kill_switch = app_settings.kill_switch
         live_execution_mode = app_settings.execution_mode
+        live_universe_mode = app_settings.universe_mode
         try:
             with session_factory() as session:
                 bot_config = ensure_bot_config(session, app_settings)
                 session.commit()
                 live_kill_switch = bool(bot_config.kill_switch)
                 live_execution_mode = bot_config.execution_mode
+                live_universe_mode = bot_config.universe_mode
         except Exception:
             pass
         return {
@@ -441,12 +492,24 @@ def create_app(
             "market_type": app_settings.market_type,
             "exchange_id": app_settings.exchange_id,
             "execution_mode": live_execution_mode,
+            "universe_mode": live_universe_mode,
             "kill_switch": live_kill_switch,
             "scheduler_enabled": app_settings.scheduler_enabled,
             "cycle_running": scheduler.is_analysis_running,
             "llm_provider": resolved_llm.provider_name,
             "database_dialect": engine.dialect.name,
         }
+
+    def _to_config_response(bot_config: Any) -> ConfigResponse:
+        return ConfigResponse(
+            trading_mode=app_settings.trading_mode,
+            market_type=app_settings.market_type,
+            exchange_id=bot_config.exchange_id,
+            kill_switch=bool(bot_config.kill_switch),
+            kill_switch_reason=bot_config.kill_switch_reason,
+            cycle_running=scheduler.is_analysis_running,
+            risk_config=bot_config_to_risk_config(bot_config),
+        )
 
     @fastapi_app.get(
         "/api/v1/config",
@@ -457,15 +520,40 @@ def create_app(
         with session_factory() as session:
             bot_config = ensure_bot_config(session, app_settings)
             session.commit()
-            return ConfigResponse(
-                trading_mode=app_settings.trading_mode,
-                market_type=app_settings.market_type,
-                exchange_id=bot_config.exchange_id,
-                kill_switch=bool(bot_config.kill_switch),
-                kill_switch_reason=bot_config.kill_switch_reason,
-                cycle_running=scheduler.is_analysis_running,
-                risk_config=bot_config_to_risk_config(bot_config),
-            )
+            return _to_config_response(bot_config)
+
+    @fastapi_app.put(
+        "/api/v1/config",
+        response_model=ConfigResponse,
+        dependencies=[Depends(require_api_auth)],
+    )
+    @fastapi_app.patch(
+        "/api/v1/config",
+        response_model=ConfigResponse,
+        dependencies=[Depends(require_api_auth)],
+    )
+    def update_config(payload: ConfigUpdateRequest) -> ConfigResponse:
+        with session_factory() as session:
+            bot_config = ensure_bot_config(session, app_settings)
+            if payload.pair_whitelist is not None:
+                bot_config.pair_whitelist = payload.pair_whitelist
+                market_data.update_whitelist(payload.pair_whitelist)
+            if payload.execution_mode is not None:
+                bot_config.execution_mode = payload.execution_mode
+            if payload.universe_mode is not None:
+                bot_config.universe_mode = payload.universe_mode
+            if payload.max_open_positions is not None:
+                bot_config.max_open_positions = payload.max_open_positions
+            if payload.sl_cooldown_hours is not None:
+                bot_config.sl_cooldown_hours = payload.sl_cooldown_hours
+            if payload.scanner_max_candidates is not None:
+                bot_config.scanner_max_candidates = payload.scanner_max_candidates
+            if payload.scanner_min_volume_usdt is not None:
+                bot_config.scanner_min_volume_usdt = payload.scanner_min_volume_usdt
+            bot_config.updated_by = "api_user"
+            session.commit()
+            session.refresh(bot_config)
+            return _to_config_response(bot_config)
 
     @fastapi_app.post(
         "/api/v1/config/kill-switch",
@@ -486,15 +574,7 @@ def create_app(
             bot_config.updated_by = "api_user"
             session.commit()
             session.refresh(bot_config)
-            return ConfigResponse(
-                trading_mode=app_settings.trading_mode,
-                market_type=app_settings.market_type,
-                exchange_id=bot_config.exchange_id,
-                kill_switch=bool(bot_config.kill_switch),
-                kill_switch_reason=bot_config.kill_switch_reason,
-                cycle_running=scheduler.is_analysis_running,
-                risk_config=bot_config_to_risk_config(bot_config),
-            )
+            return _to_config_response(bot_config)
 
     @fastapi_app.post(
         "/api/v1/risk/evaluate",

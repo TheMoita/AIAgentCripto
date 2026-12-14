@@ -45,49 +45,55 @@ class ApiClient {
     String path, {
     Map<String, String>? queryParameters,
     bool authenticated = true,
-  }) async {
+  }) {
     final uri = _buildUri(path, queryParameters);
     final headers = _buildHeaders(authenticated: authenticated);
-    try {
-      final response = await _httpClient
-          .get(uri, headers: headers)
-          .timeout(_timeout);
-      return _decodeResponse(response);
-    } on ApiException {
-      rethrow;
-    } on TimeoutException {
-      throw const NetworkException(
-        'Tempo limite esgotado ao contactar o backend.',
-      );
-    } on SocketException catch (exc) {
-      throw NetworkException(
-        'Falha de rede ao ligar ao backend: ${exc.message}',
-      );
-    } on http.ClientException catch (exc) {
-      throw NetworkException('Erro HTTP ao contactar o backend: ${exc.message}');
-    } catch (exc) {
-      throw NetworkException('Erro inesperado de ligação: $exc');
-    }
+    return _sendJsonRequest(() => _httpClient.get(uri, headers: headers));
   }
 
   Future<Map<String, dynamic>> postJson(
     String path, {
     Map<String, dynamic>? body,
     bool authenticated = true,
-  }) async {
+  }) {
     final uri = _buildUri(path, null);
     final headers = _buildHeaders(
       authenticated: authenticated,
       includeJsonContentType: true,
     );
+    return _sendJsonRequest(
+      () => _httpClient.post(
+        uri,
+        headers: headers,
+        body: body == null ? null : jsonEncode(body),
+      ),
+    );
+  }
+
+  Future<Map<String, dynamic>> putJson(
+    String path, {
+    Map<String, dynamic>? body,
+    bool authenticated = true,
+  }) {
+    final uri = _buildUri(path, null);
+    final headers = _buildHeaders(
+      authenticated: authenticated,
+      includeJsonContentType: true,
+    );
+    return _sendJsonRequest(
+      () => _httpClient.put(
+        uri,
+        headers: headers,
+        body: body == null ? null : jsonEncode(body),
+      ),
+    );
+  }
+
+  Future<Map<String, dynamic>> _sendJsonRequest(
+    Future<http.Response> Function() send,
+  ) async {
     try {
-      final response = await _httpClient
-          .post(
-            uri,
-            headers: headers,
-            body: body == null ? null : jsonEncode(body),
-          )
-          .timeout(_timeout);
+      final response = await send().timeout(_timeout);
       return _decodeResponse(response);
     } on ApiException {
       rethrow;

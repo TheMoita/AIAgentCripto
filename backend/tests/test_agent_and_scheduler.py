@@ -34,13 +34,15 @@ from app.agent.providers import (
 )
 from app.agent.runner import TradingAgentRunner
 from app.config import DEFAULT_ENV_FILE, Settings, load_settings
-from app.db.models import AgentRunRow, OrderRow, SignalRow
+from app.db.models import AgentRunRow, BotConfigRow, OrderRow, PaperPositionRow, SignalRow
 from app.db.session import create_db_engine, create_session_factory, ensure_bot_config
 from app.execution.base import OrderRequest
 from app.execution.paper_broker import PaperBroker
 from app.main import create_app
+from app.market.scanner import DynamicMarketScanner, is_eligible_spot_usdt_symbol
 from app.market_data import IndicatorSnapshot, MarketDataProvider, TickerQuote
-from app.models import TradeSignal
+from app.models import PortfolioState, RiskConfig, RiskViolationCode, TradeSignal
+from app.risk_engine import RiskEngine
 from app.scheduler import TradingScheduler
 from app.services.trading_service import submit_paper_signal
 
@@ -1550,5 +1552,377 @@ def test_cycle_lock_released_on_error_per_symbol_commit_and_timeouts(
         with pytest.raises(RuntimeError, match="Unexpected crash"):
             scheduler.run_reserved_analysis_cycle()
         assert scheduler.is_analysis_running is False
+    finally:
+        engine.dispose()
+
+
+# ---------------------------------------------------------------------------
+# 8. AUTONOMOUS Execution, SL Cooldown, Max Open Positions & Dynamic Scanner
+# ---------------------------------------------------------------------------
+
+
+def test_autonomous_mode_executes_directly_and_enforces_sl_cooldown_and_max_positions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_url = _setup_db(tmp_path, "autonomous_guardrails.db", monkeypatch)
+    settings = _make_settings(
+        db_url,
+        symbol_cooldown_minutes=0,
+        execution_mode="COPILOT",
+    )
+    prices: Dict[str, Decimal] = {
+        "BTC/USDT": Decimal("50000"),
+        "ETH/USDT": Decimal("3000"),
+        "SOL/USDT": Decimal("100"),
+    }
+    market_data = MarketDataProvider(
+        exchange_id="binance",
+        whitelist_symbols=settings.pair_whitelist,
+        exchange_client=_FakeCcxtExchange(prices),
+    )
+
+    def buy_json(symbol: str) -> str:
+        return json.dumps(
+            {
+                "action": "BUY",
+                "symbol": symbol,
+                "timeframe": "4h",
+                "confidence": 0.85,
+                "stop_loss_pct": 0.03,
+                "take_profit_pct": 0.07,
+                "position_size_pct": 0.08,
+                "reasoning": "Sinal de compra forte com EMA20 acima da EMA50.",
+            }
+        )
+
+    def sell_json(symbol: str) -> str:
+        return json.dumps(
+            {
+                "action": "SELL",
+                "symbol": symbol,
+                "timeframe": "4h",
+                "confidence": 0.85,
+                "stop_loss_pct": None,
+                "take_profit_pct": None,
+                "position_size_pct": None,
+                "reasoning": "Fecho tático de posição Spot em lucro.",
+            }
+        )
+
+    mode_holder = {"mode": "BUY"}
+    llm_provider = MockLLMProvider(
+        responses={
+            "BTC/USDT": lambda ctx: (
+                sell_json("BTC/USDT")
+                if mode_holder["mode"] == "SELL_BTC"
+                else buy_json("BTC/USDT")
+            ),
+            "ETH/USDT": lambda ctx: buy_json("ETH/USDT"),
+            "SOL/USDT": lambda ctx: buy_json("SOL/USDT"),
+        }
+    )
+
+    app = create_app(
+        settings=settings,
+        market_data_provider=market_data,
+        llm_provider=llm_provider,
+        context_provider=_InjectedExternalContextProvider(),
+    )
+    client = TestClient(app)
+    headers = {"Authorization": f"Bearer {AUTH_TOKEN}"}
+
+    # Update bot_config via PUT /api/v1/config to AUTONOMOUS, max_open_positions=2, sl_cooldown_hours=8
+    upd_resp = client.put(
+        "/api/v1/config",
+        headers=headers,
+        json={
+            "execution_mode": "AUTONOMOUS",
+            "max_open_positions": 2,
+            "sl_cooldown_hours": 8,
+            "universe_mode": "WHITELIST",
+            "pair_whitelist": ["BTC/USDT", "ETH/USDT", "SOL/USDT"],
+        },
+    )
+    assert upd_resp.status_code == 200
+    upd_body = upd_resp.json()
+    assert upd_body["risk_config"]["execution_mode"] == "AUTONOMOUS"
+    assert upd_body["risk_config"]["max_open_positions"] == 2
+    assert upd_body["risk_config"]["sl_cooldown_hours"] == 8
+
+    # Invalid non-USDT whitelist pair rejected
+    bad_upd = client.put(
+        "/api/v1/config",
+        headers=headers,
+        json={"pair_whitelist": ["ETH/BTC"]},
+    )
+    assert bad_upd.status_code == 422
+
+    # Run cycle across BTC/USDT, ETH/USDT, SOL/USDT in AUTONOMOUS mode:
+    # BTC and ETH execute directly (status == EXECUTED, no PENDING_APPROVAL);
+    # SOL is blocked by max_open_positions=2!
+    cyc = client.post("/api/v1/agent/run-cycle", headers=headers)
+    assert cyc.status_code == 202
+    assert cyc.json() == {"status": "started"}
+
+    pending = client.get("/api/v1/signals?status=PENDING_APPROVAL", headers=headers).json()
+    assert pending["total"] == 0
+
+    executed = client.get("/api/v1/signals?status=EXECUTED", headers=headers).json()
+    assert executed["total"] == 2
+    assert {item["symbol"] for item in executed["items"]} == {"BTC/USDT", "ETH/USDT"}
+
+    blocked = client.get("/api/v1/signals?status=BLOCKED_BY_RISK", headers=headers).json()
+    assert blocked["total"] == 1
+    assert blocked["items"][0]["symbol"] == "SOL/USDT"
+    assert "MAX_OPEN_POSITIONS_EXCEEDED" in blocked["items"][0]["risk_rejection_reasons"]
+
+    portfolio = client.get("/api/v1/portfolio", headers=headers).json()
+    assert len(portfolio["open_positions"]) == 2
+
+    # Drop ETH/USDT price below stop_loss to trigger STOP_LOSS close via monitor_run
+    prices["ETH/USDT"] = Decimal("2800")
+    mon = client.post("/api/v1/monitor/run", headers=headers)
+    assert mon.status_code == 200
+    assert mon.json()["mark_to_market"]["stop_loss_triggered"] == 1
+
+    # Re-entering ETH/USDT right after STOP_LOSS is blocked by sl_cooldown_hours=8
+    prices["ETH/USDT"] = Decimal("3000")
+    cyc_eth = client.post(
+        "/api/v1/agent/run-cycle",
+        headers=headers,
+        json={"symbol": "ETH/USDT", "timeframe": "4h"},
+    )
+    assert cyc_eth.status_code == 202
+
+    blocked_after_sl = client.get(
+        "/api/v1/signals?status=BLOCKED_BY_RISK&symbol=ETH/USDT", headers=headers
+    ).json()
+    assert blocked_after_sl["total"] == 1
+    assert (
+        "STOP_LOSS_COOLDOWN_ACTIVE"
+        in blocked_after_sl["items"][0]["risk_rejection_reasons"]
+    )
+    assert "STOP_LOSS" in (blocked_after_sl["items"][0]["rejection_reason"] or "")
+
+    # Verify RiskEngine unblocks ETH/USDT once sl_cooldown_hours (8h) has elapsed
+    SessionFactory = app.state.session_factory
+    with SessionFactory() as session:
+        eth_sl_ts = datetime.now(timezone.utc) - timedelta(hours=9)
+        re_entry_signal = TradeSignal(
+            symbol="ETH/USDT",
+            action="BUY",
+            timeframe="4h",
+            stop_loss_pct=Decimal("0.03"),
+            take_profit_pct=Decimal("0.07"),
+            position_size_pct=Decimal("0.05"),
+            confidence=Decimal("0.85"),
+            rationale="Cooldown expirado.",
+        )
+        decision = RiskEngine(
+            RiskConfig(
+                pair_whitelist=frozenset({"BTC/USDT", "ETH/USDT", "SOL/USDT"}),
+                sl_cooldown_hours=8,
+                symbol_cooldown_minutes=0,
+            )
+        ).evaluate(
+            re_entry_signal,
+            PortfolioState(
+                total_equity_quote=Decimal("1000"),
+                available_quote_balance=Decimal("900"),
+                daily_start_equity_quote=Decimal("1000"),
+                last_stop_loss_timestamps={"ETH/USDT": eth_sl_ts},
+            ),
+        )
+        assert decision.approved is True
+
+    # SELL signal in AUTONOMOUS mode closes open BTC/USDT position directly -> EXECUTED
+    mode_holder["mode"] = "SELL_BTC"
+    cyc_sell = client.post(
+        "/api/v1/agent/run-cycle",
+        headers=headers,
+        json={"symbol": "BTC/USDT", "timeframe": "4h"},
+    )
+    assert cyc_sell.status_code == 202
+
+    portfolio_after_sell = client.get("/api/v1/portfolio", headers=headers).json()
+    assert portfolio_after_sell["open_positions"] == []
+
+
+def test_dynamic_scanner_filtering_scoring_open_positions_and_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert is_eligible_spot_usdt_symbol("BTC/USDT") is True
+    assert is_eligible_spot_usdt_symbol("JUP/USDT") is True
+    assert is_eligible_spot_usdt_symbol("USDC/USDT") is False
+    assert is_eligible_spot_usdt_symbol("FDUSD/USDT") is False
+    assert is_eligible_spot_usdt_symbol("EUR/USDT") is False
+    assert is_eligible_spot_usdt_symbol("TRY/USDT") is False
+    assert is_eligible_spot_usdt_symbol("BTCUP/USDT") is False
+    assert is_eligible_spot_usdt_symbol("ETH3L/USDT") is False
+    assert is_eligible_spot_usdt_symbol("BTC/USDT:USDT") is False
+    assert is_eligible_spot_usdt_symbol("ETH/BTC") is False
+
+    class _ScannerFakeCcxt:
+        def __init__(self, fail_tickers: bool = False) -> None:
+            self.fail_tickers = fail_tickers
+            self.tickers = {
+                "USDC/USDT": {"symbol": "USDC/USDT", "last": 1.0, "bid": 1.0, "ask": 1.0, "quoteVolume": 900_000_000},
+                "FDUSD/USDT": {"symbol": "FDUSD/USDT", "last": 1.0, "bid": 1.0, "ask": 1.0, "quoteVolume": 400_000_000},
+                "BTCUP/USDT": {"symbol": "BTCUP/USDT", "last": 10.0, "bid": 10.0, "ask": 10.0, "quoteVolume": 120_000_000},
+                "TINY/USDT": {"symbol": "TINY/USDT", "last": 0.5, "bid": 0.5, "ask": 0.5, "quoteVolume": 10_000_000},
+                "BTC/USDT": {"symbol": "BTC/USDT", "last": 50000.0, "bid": 50000.0, "ask": 50000.0, "quoteVolume": 500_000_000},
+                "ETH/USDT": {"symbol": "ETH/USDT", "last": 3000.0, "bid": 3000.0, "ask": 3000.0, "quoteVolume": 350_000_000},
+                "SOL/USDT": {"symbol": "SOL/USDT", "last": 150.0, "bid": 150.0, "ask": 150.0, "quoteVolume": 220_000_000},
+                "ARB/USDT": {"symbol": "ARB/USDT", "last": 1.2, "bid": 1.2, "ask": 1.2, "quoteVolume": 180_000_000},
+                "AVAX/USDT": {"symbol": "AVAX/USDT", "last": 35.0, "bid": 35.0, "ask": 35.0, "quoteVolume": 95_000_000},
+            }
+
+        def fetch_tickers(self) -> Dict[str, Any]:
+            if self.fail_tickers:
+                raise RuntimeError("Simulated exchange tickers outage")
+            return self.tickers
+
+        def fetch_ticker(self, symbol: str) -> Dict[str, Any]:
+            return self.tickers[symbol]
+
+        def fetch_ohlcv(
+            self, symbol: str, timeframe: str = "4h", limit: int = 100
+        ) -> List[List[Any]]:
+            base = float(self.tickers[symbol]["last"])
+            rows: List[List[Any]] = []
+            for idx in range(60):
+                # Give ARB/USDT strong trend + high RSI + late volume spike so it scores top
+                if symbol == "ARB/USDT":
+                    close = base * (1.0 + idx * 0.015)
+                    vol = 500.0 if idx == 59 else 100.0
+                elif symbol == "SOL/USDT":
+                    close = base * (1.0 + idx * 0.008)
+                    vol = 250.0 if idx == 59 else 100.0
+                else:
+                    close = base
+                    vol = 100.0
+                rows.append(
+                    [
+                        1700000000000 + idx * 14400000,
+                        close * 0.99,
+                        close * 1.02,
+                        close * 0.98,
+                        close,
+                        vol,
+                    ]
+                )
+            return rows
+
+    db_url = _setup_db(tmp_path, "dynamic_scanner.db", monkeypatch)
+    settings = _make_settings(
+        db_url,
+        execution_mode="AUTONOMOUS",
+        universe_mode="DYNAMIC_SCANNER",
+        scanner_max_candidates=2,
+        scanner_min_volume_usdt=Decimal("50000000"),
+    )
+    fake_ccxt = _ScannerFakeCcxt()
+    market_data = MarketDataProvider(
+        exchange_id="binance",
+        whitelist_symbols=settings.pair_whitelist,
+        exchange_client=fake_ccxt,
+    )
+    scanner = DynamicMarketScanner(market_data=market_data)
+
+    engine = create_db_engine(db_url)
+    SessionFactory = create_session_factory(engine)
+    broker = PaperBroker(session_factory=SessionFactory, settings=settings)
+
+    try:
+        with SessionFactory() as session:
+            bot_config = ensure_bot_config(session, settings)
+            bot_config.execution_mode = "AUTONOMOUS"
+            bot_config.universe_mode = "DYNAMIC_SCANNER"
+            bot_config.scanner_max_candidates = 2
+            bot_config.scanner_min_volume_usdt = Decimal("50000000")
+            # Open a position in AVAX/USDT (low score) to verify mandatory inclusion
+            broker.submit_order(
+                OrderRequest(symbol="AVAX/USDT", side="BUY", notional_quote=Decimal("50")),
+                ticker=TickerQuote(
+                    symbol="AVAX/USDT",
+                    bid=Decimal("35"),
+                    ask=Decimal("35"),
+                    last=Decimal("35"),
+                ),
+                session=session,
+            )
+            session.commit()
+
+            sel = scanner.select_universe(
+                bot_config=bot_config,
+                open_position_symbols=["AVAX/USDT", "ARB/USDT", "AVAX/USDT"],
+                timeframe="4h",
+            )
+            assert sel.fallback_used is False
+            assert sel.mode == "DYNAMIC_SCANNER"
+            # Stablecoins, leveraged, and TINY/USDT (<50M) excluded
+            scored_syms = {c.symbol for c in sel.scored_candidates}
+            assert "USDC/USDT" not in scored_syms
+            assert "FDUSD/USDT" not in scored_syms
+            assert "BTCUP/USDT" not in scored_syms
+            assert "TINY/USDT" not in scored_syms
+            # Top 2 scored candidates + mandatory open position AVAX/USDT (deduped)
+            assert "ARB/USDT" in sel.symbols
+            assert "SOL/USDT" in sel.symbols
+            assert "AVAX/USDT" in sel.symbols
+            assert len(sel.symbols) == len(set(sel.symbols))
+
+        # Test end-to-end AUTONOMOUS + DYNAMIC_SCANNER cycle executes dynamic BUY
+        llm_provider = MockLLMProvider(
+            responses={
+                "ARB/USDT": json.dumps(
+                    {
+                        "action": "BUY",
+                        "symbol": "ARB/USDT",
+                        "timeframe": "4h",
+                        "confidence": 0.85,
+                        "stop_loss_pct": 0.03,
+                        "take_profit_pct": 0.07,
+                        "position_size_pct": 0.05,
+                        "reasoning": "Expansão de volume com cruzamento EMA20/EMA50 em 4h.",
+                    }
+                )
+            }
+        )
+        runner = TradingAgentRunner(
+            settings=settings,
+            broker=broker,
+            llm_provider=llm_provider,
+            sleep_fn=lambda _: None,
+        )
+        scheduler = TradingScheduler(
+            settings=settings,
+            session_factory=SessionFactory,
+            broker=broker,
+            market_data=market_data,
+            agent_runner=runner,
+            scanner=scanner,
+        )
+        res = scheduler.run_analysis_cycle()
+        arb_item = next(item for item in res.items if item.symbol == "ARB/USDT")
+        assert arb_item.status == "SUCCESS"
+        assert arb_item.signal_status == "EXECUTED"
+
+        # On exchange ticker outage, scanner falls back cleanly to whitelist + open positions
+        fake_ccxt.fail_tickers = True
+        with SessionFactory() as session:
+            bot_config = ensure_bot_config(session, settings)
+            fallback_sel = scanner.select_universe(
+                bot_config=bot_config,
+                open_position_symbols=["AVAX/USDT"],
+                timeframe="4h",
+            )
+            assert fallback_sel.fallback_used is True
+            assert fallback_sel.symbols == [
+                "BTC/USDT",
+                "ETH/USDT",
+                "SOL/USDT",
+                "AVAX/USDT",
+            ]
     finally:
         engine.dispose()

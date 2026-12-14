@@ -108,6 +108,9 @@ class AppController extends ChangeNotifier {
   bool _isTestingConnection = false;
   bool get isTestingConnection => _isTestingConnection;
 
+  bool _isSavingBotConfig = false;
+  bool get isSavingBotConfig => _isSavingBotConfig;
+
   bool _isLoadingMoreOrders = false;
   bool get isLoadingMoreOrders => _isLoadingMoreOrders;
 
@@ -322,6 +325,40 @@ class AppController extends ChangeNotifier {
       return ActionFeedback(success: false, message: exc.message);
     } finally {
       _isTogglingKillSwitch = false;
+      notifyListeners();
+    }
+  }
+
+  Future<ActionFeedback> updateBotConfig({
+    List<String>? pairWhitelist,
+    String? executionMode,
+    String? universeMode,
+    int? maxOpenPositions,
+    int? slCooldownHours,
+    int? scannerMaxCandidates,
+  }) async {
+    _isSavingBotConfig = true;
+    notifyListeners();
+    try {
+      final updated = await _apiService.updateConfig(
+        pairWhitelist: pairWhitelist,
+        executionMode: executionMode,
+        universeMode: universeMode,
+        maxOpenPositions: maxOpenPositions,
+        slCooldownHours: slCooldownHours,
+        scannerMaxCandidates: scannerMaxCandidates,
+      );
+      _botConfig = updated;
+      _health = await _apiService.getHealth();
+      return ActionFeedback(
+        success: true,
+        message:
+            'Configuração guardada: ${updated.riskConfig.executionMode} · ${updated.riskConfig.universeMode}.',
+      );
+    } on ApiException catch (exc) {
+      return ActionFeedback(success: false, message: exc.message);
+    } finally {
+      _isSavingBotConfig = false;
       notifyListeners();
     }
   }

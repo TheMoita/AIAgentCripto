@@ -3,7 +3,7 @@
 import json
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Dict, FrozenSet, Optional, Set
+from typing import Any, Callable, Collection, Dict, FrozenSet, Optional, Set
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 from sqlalchemy import func, select
@@ -184,6 +184,7 @@ class TradingAgentRunner:
         market_data: Optional[MarketDataProvider] = None,
         now: Optional[datetime] = None,
         degraded_models: Optional[Set[str]] = None,
+        allowed_symbols: Optional[Collection[str]] = None,
     ) -> AgentRunOutcome:
         """Invoke LLMProvider, strictly validate JSON, log AgentRunRow, and route through RiskEngine."""
         eval_now = _ensure_utc(now or _utcnow())
@@ -335,6 +336,7 @@ class TradingAgentRunner:
             auto_execute=False,
             model_name=llm_response.model_name,
             now=eval_now,
+            allowed_symbols=allowed_symbols,
         )
 
         run_row = AgentRunRow(

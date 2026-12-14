@@ -33,29 +33,43 @@ class FakeTradingApiService implements TradingApiService {
   String? lastApprovedSignalId;
   String? lastRejectedSignalId;
 
-  static HealthStatus defaultHealth() => const HealthStatus(
+  static HealthStatus defaultHealth({
+    String executionMode = 'COPILOT',
+    String universeMode = 'WHITELIST',
+  }) =>
+      HealthStatus(
         status: 'ok',
         tradingMode: 'PAPER',
         marketType: 'SPOT',
         exchangeId: 'binance',
-        executionMode: 'COPILOT',
+        executionMode: executionMode,
+        universeMode: universeMode,
         killSwitch: false,
         schedulerEnabled: false,
         llmProvider: 'mock',
         databaseDialect: 'sqlite',
       );
 
-  static BotConfig defaultBotConfig({bool killSwitch = false}) => BotConfig(
+  static BotConfig defaultBotConfig({
+    bool killSwitch = false,
+    String executionMode = 'COPILOT',
+    String universeMode = 'WHITELIST',
+    List<String> pairWhitelist = const ['BTC/USDT', 'ETH/USDT', 'SOL/USDT'],
+    int maxOpenPositions = 3,
+    int slCooldownHours = 8,
+    int scannerMaxCandidates = 4,
+  }) =>
+      BotConfig(
         tradingMode: 'PAPER',
         marketType: 'SPOT',
         exchangeId: 'binance',
         killSwitch: killSwitch,
         killSwitchReason: killSwitch ? 'Ativado manualmente' : null,
         riskConfig: RiskConfigData(
-          pairWhitelist: const ['BTC/USDT', 'ETH/USDT', 'SOL/USDT'],
+          pairWhitelist: pairWhitelist,
           maxPositionSizePct: '0.10000000',
           maxPositionSizeQuote: null,
-          maxOpenPositions: 3,
+          maxOpenPositions: maxOpenPositions,
           requireStopLoss: true,
           minStopLossPct: '0.01000000',
           maxStopLossPct: '0.08000000',
@@ -63,8 +77,12 @@ class FakeTradingApiService implements TradingApiService {
           maxDailyDrawdownPct: '0.03000000',
           symbolCooldownMinutes: 240,
           minConfidence: '0.65000000',
-          executionMode: 'COPILOT',
+          executionMode: executionMode,
           signalTtlMinutes: 30,
+          slCooldownHours: slCooldownHours,
+          universeMode: universeMode,
+          scannerMaxCandidates: scannerMaxCandidates,
+          scannerMinVolumeUsdt: '50000000.00000000',
           killSwitch: killSwitch,
         ),
       );
@@ -218,6 +236,45 @@ class FakeTradingApiService implements TradingApiService {
   @override
   Future<BotConfig> getConfig() async {
     calls.add('getConfig');
+    return botConfig;
+  }
+
+  @override
+  Future<BotConfig> updateConfig({
+    List<String>? pairWhitelist,
+    String? executionMode,
+    String? universeMode,
+    int? maxOpenPositions,
+    int? slCooldownHours,
+    int? scannerMaxCandidates,
+  }) async {
+    calls.add('updateConfig');
+    final nextExec = executionMode ?? botConfig.riskConfig.executionMode;
+    final nextUniverse = universeMode ?? botConfig.riskConfig.universeMode;
+    botConfig = defaultBotConfig(
+      killSwitch: botConfig.killSwitch,
+      executionMode: nextExec,
+      universeMode: nextUniverse,
+      pairWhitelist: pairWhitelist ?? botConfig.riskConfig.pairWhitelist,
+      maxOpenPositions:
+          maxOpenPositions ?? botConfig.riskConfig.maxOpenPositions,
+      slCooldownHours: slCooldownHours ?? botConfig.riskConfig.slCooldownHours,
+      scannerMaxCandidates:
+          scannerMaxCandidates ?? botConfig.riskConfig.scannerMaxCandidates,
+    );
+    health = HealthStatus(
+      status: health.status,
+      tradingMode: health.tradingMode,
+      marketType: health.marketType,
+      exchangeId: health.exchangeId,
+      executionMode: nextExec,
+      universeMode: nextUniverse,
+      killSwitch: health.killSwitch,
+      schedulerEnabled: health.schedulerEnabled,
+      cycleRunning: health.cycleRunning,
+      llmProvider: health.llmProvider,
+      databaseDialect: health.databaseDialect,
+    );
     return botConfig;
   }
 

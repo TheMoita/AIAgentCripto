@@ -1,5 +1,6 @@
 import 'package:ai_agent_cripto_app/app.dart';
 import 'package:ai_agent_cripto_app/screens/dashboard_screen.dart';
+import 'package:ai_agent_cripto_app/screens/settings_screen.dart';
 import 'package:ai_agent_cripto_app/services/config_storage.dart';
 import 'package:ai_agent_cripto_app/state/app_controller.dart';
 import 'package:flutter/material.dart';
@@ -84,12 +85,30 @@ void main() {
       expect(find.text('VALIDATION_ERROR'), findsOneWidget);
       expect(find.text('1.4k tok'), findsOneWidget);
 
-      // Tab 4: Definições
+      // Tab 4: Definições (Connection + Editable Autonomous & Scanner + Read-only Risk)
       await tester.tap(find.text('Definições'));
       await tester.pumpAndSettle();
       expect(find.text('Testar Ligação'), findsOneWidget);
+
+      final settingsScrollable = find
+          .descendant(
+            of: find.byType(SettingsScreen),
+            matching: find.byType(Scrollable),
+          )
+          .first;
+      await tester.drag(settingsScrollable, const Offset(0, -450));
+      await tester.pumpAndSettle();
+      expect(find.text('Modo Autónomo & Scanner'), findsOneWidget);
+      expect(
+        find.byKey(const Key('save_bot_config_button')),
+        findsOneWidget,
+      );
+
+      await tester.drag(settingsScrollable, const Offset(0, -450));
+      await tester.pumpAndSettle();
       expect(find.text('BTC/USDT, ETH/USDT, SOL/USDT'), findsOneWidget);
 
+      FlutterError.onError = previousOnError;
       expect(tester.takeException(), isNull);
       expect(
         capturedErrors,

@@ -33,6 +33,7 @@ class RiskViolationCode(str, Enum):
     CONFIDENCE_TOO_LOW = "CONFIDENCE_TOO_LOW"
     MAX_OPEN_POSITIONS_EXCEEDED = "MAX_OPEN_POSITIONS_EXCEEDED"
     SYMBOL_COOLDOWN_ACTIVE = "SYMBOL_COOLDOWN_ACTIVE"
+    STOP_LOSS_COOLDOWN_ACTIVE = "STOP_LOSS_COOLDOWN_ACTIVE"
     INSUFFICIENT_EQUITY = "INSUFFICIENT_EQUITY"
     MISSING_POSITION_SIZE = "MISSING_POSITION_SIZE"
     INVALID_POSITION_SIZE = "INVALID_POSITION_SIZE"
@@ -175,6 +176,12 @@ class RiskConfig(BaseModel):
     )
     execution_mode: Literal["COPILOT", "AUTONOMOUS"] = "COPILOT"
     signal_ttl_minutes: int = Field(default=30, ge=1)
+    sl_cooldown_hours: int = Field(default=8, ge=0)
+    universe_mode: Literal["WHITELIST", "DYNAMIC_SCANNER"] = "WHITELIST"
+    scanner_max_candidates: int = Field(default=4, ge=1, le=20)
+    scanner_min_volume_usdt: Decimal = Field(
+        default=Decimal("50000000"), gt=Decimal("0")
+    )
     kill_switch: bool = False
 
     @model_validator(mode="before")
@@ -216,6 +223,7 @@ class PortfolioState(BaseModel):
     open_positions_quote: Dict[str, Decimal] = Field(default_factory=dict)
     open_positions_count: Optional[int] = Field(default=None, ge=0)
     last_order_timestamps: Dict[str, datetime] = Field(default_factory=dict)
+    last_stop_loss_timestamps: Dict[str, datetime] = Field(default_factory=dict)
 
     @field_validator("open_positions_quote")
     @classmethod
@@ -230,7 +238,7 @@ class PortfolioState(BaseModel):
             normalized[norm_symbol] = normalized.get(norm_symbol, Decimal("0")) + exposure
         return normalized
 
-    @field_validator("last_order_timestamps")
+    @field_validator("last_order_timestamps", "last_stop_loss_timestamps")
     @classmethod
     def normalize_order_timestamps(
         cls, value: Dict[str, datetime]

@@ -16,7 +16,7 @@ class AIAgentCriptoApp extends StatelessWidget {
     );
 
     return MaterialApp(
-      title: 'AIAgentCripto',
+      title: 'CAIA',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         useMaterial3: true,

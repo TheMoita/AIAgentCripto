@@ -1,6 +1,7 @@
 import 'package:ai_agent_cripto_app/app.dart';
 import 'package:ai_agent_cripto_app/core/network/api_exceptions.dart';
 import 'package:ai_agent_cripto_app/screens/dashboard_screen.dart';
+import 'package:ai_agent_cripto_app/screens/settings_screen.dart';
 import 'package:ai_agent_cripto_app/screens/signals_screen.dart';
 import 'package:ai_agent_cripto_app/services/config_storage.dart';
 import 'package:ai_agent_cripto_app/state/app_controller.dart';
@@ -222,6 +223,85 @@ void main() {
         fakeApi.calls.sublist(callsBefore),
         containsAll(['getHealth', 'getPortfolio', 'getAgentRuns']),
       );
+    },
+  );
+
+  testWidgets(
+    'AUTONOMOUS mode hides empty pending block and Settings edits config cleanly',
+    (WidgetTester tester) async {
+      final fakeApi = FakeTradingApiService(
+        initialHealth: FakeTradingApiService.defaultHealth(
+          executionMode: 'AUTONOMOUS',
+        ),
+        initialConfig: FakeTradingApiService.defaultBotConfig(
+          executionMode: 'AUTONOMOUS',
+        ),
+        initialSignals: [
+          FakeTradingApiService.defaultSignals()[1],
+          FakeTradingApiService.defaultSignals()[2],
+        ],
+      );
+      final setup = await _buildTestApp(tester, fakeApi: fakeApi);
+
+      // Signals tab in AUTONOMOUS mode with 0 pending hides 'Sem sinais pendentes'
+      await tester.tap(find.text('Sinais'));
+      await tester.pumpAndSettle();
+      expect(find.text('Sinais · Autónomo'), findsOneWidget);
+      expect(find.text('Sem sinais pendentes'), findsNothing);
+      expect(find.text('Histórico de Sinais'), findsOneWidget);
+
+      // Settings tab: edit execution mode, universe mode, whitelist & save
+      await tester.tap(find.text('Definições'));
+      await tester.pumpAndSettle();
+
+      final settingsScrollable = find
+          .descendant(
+            of: find.byType(SettingsScreen),
+            matching: find.byType(Scrollable),
+          )
+          .first;
+      await tester.drag(settingsScrollable, const Offset(0, -350));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Scanner'));
+      await tester.pumpAndSettle();
+
+      await tester.enterText(
+        find.byKey(const Key('whitelist_add_field')),
+        'BNB/USDT',
+      );
+      await tester.tap(find.byKey(const Key('whitelist_add_button')));
+      await tester.pumpAndSettle();
+
+      await tester.ensureVisible(
+        find.byKey(const Key('config_max_open_positions_field')),
+      );
+      await tester.enterText(
+        find.byKey(const Key('config_max_open_positions_field')),
+        '4',
+      );
+      await tester.enterText(
+        find.byKey(const Key('config_sl_cooldown_hours_field')),
+        '12',
+      );
+      await tester.ensureVisible(
+        find.byKey(const Key('save_bot_config_button')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('save_bot_config_button')));
+      await tester.pumpAndSettle();
+
+      expect(fakeApi.calls, contains('updateConfig'));
+      expect(
+        setup.controller.botConfig?.riskConfig.universeMode,
+        'DYNAMIC_SCANNER',
+      );
+      expect(
+        setup.controller.botConfig?.riskConfig.pairWhitelist,
+        contains('BNB/USDT'),
+      );
+      expect(setup.controller.botConfig?.riskConfig.maxOpenPositions, 4);
+      expect(setup.controller.botConfig?.riskConfig.slCooldownHours, 12);
     },
   );
 }

@@ -143,12 +143,27 @@ class SignalsScreen extends StatelessWidget {
         final theme = Theme.of(context);
         final pending = controller.pendingSignals;
         final history = controller.historySignals;
+        final executionMode =
+            controller.botConfig?.riskConfig.executionMode ??
+            controller.health?.executionMode ??
+            'COPILOT';
+        final isAutonomous = executionMode == 'AUTONOMOUS';
+        final showPendingSection = !isAutonomous || pending.isNotEmpty;
 
         return RefreshIndicator(
           onRefresh: controller.refreshSignals,
           child: ListView(
             padding: const EdgeInsets.all(16),
             children: [
+              Text(
+                isAutonomous
+                    ? 'Modo Autónomo: sinais válidos executam diretamente no PaperBroker.'
+                    : 'Modo Copiloto: aprova ou rejeita propostas antes da execução.',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: theme.colorScheme.onSurfaceVariant,
+                ),
+              ),
+              const SizedBox(height: 12),
               if (controller.errorMessage != null) ...[
                 ErrorRetryView(
                   message: controller.errorMessage!,
@@ -158,47 +173,47 @@ class SignalsScreen extends StatelessWidget {
                 const SizedBox(height: 14),
               ],
 
-              // Highlighted Copilot Pending Approval section
-              Row(
-                children: [
-                  const Icon(
-                    Icons.pending_actions,
-                    size: 18,
-                    color: Color(0xFFD97706),
-                  ),
-                  const SizedBox(width: 6),
-                  Expanded(
-                    child: Text(
-                      'Pendentes de Aprovação (${pending.length})',
-                      style: theme.textTheme.titleSmall?.copyWith(
-                        fontWeight: FontWeight.w800,
+              if (showPendingSection) ...[
+                Row(
+                  children: [
+                    const Icon(
+                      Icons.pending_actions,
+                      size: 18,
+                      color: Color(0xFFD97706),
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        'Pendentes de Aprovação (${pending.length})',
+                        style: theme.textTheme.titleSmall?.copyWith(
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                if (pending.isEmpty)
+                  const EmptyStateView(
+                    icon: Icons.inbox_outlined,
+                    title: 'Sem sinais pendentes',
+                    subtitle:
+                        'Novas propostas geradas pelo agente em modo COPILOT aparecem aqui.',
+                  )
+                else
+                  ...pending.map(
+                    (signal) => Padding(
+                      padding: const EdgeInsets.only(bottom: 10),
+                      child: PendingSignalCard(
+                        signal: signal,
+                        isProcessing: controller.processingSignalId == signal.id,
+                        onApprove: () => _confirmApprove(context, signal),
+                        onReject: () => _confirmReject(context, signal),
                       ),
                     ),
                   ),
-                ],
-              ),
-              const SizedBox(height: 8),
-              if (pending.isEmpty)
-                const EmptyStateView(
-                  icon: Icons.inbox_outlined,
-                  title: 'Sem sinais pendentes',
-                  subtitle:
-                      'Novas propostas geradas pelo agente em modo COPILOT aparecem aqui.',
-                )
-              else
-                ...pending.map(
-                  (signal) => Padding(
-                    padding: const EdgeInsets.only(bottom: 10),
-                    child: PendingSignalCard(
-                      signal: signal,
-                      isProcessing: controller.processingSignalId == signal.id,
-                      onApprove: () => _confirmApprove(context, signal),
-                      onReject: () => _confirmReject(context, signal),
-                    ),
-                  ),
-                ),
-
-              const SizedBox(height: 18),
+                const SizedBox(height: 18),
+              ],
               Text(
                 'Histórico de Sinais',
                 style: theme.textTheme.titleSmall?.copyWith(

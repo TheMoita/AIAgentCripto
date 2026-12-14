@@ -155,6 +155,25 @@ class RiskEngine:
                         ),
                     )
 
+            if (
+                self.config.sl_cooldown_hours > 0
+                and signal.symbol in portfolio.last_stop_loss_timestamps
+            ):
+                last_sl_ts = portfolio.last_stop_loss_timestamps[signal.symbol]
+                sl_cooldown = timedelta(hours=self.config.sl_cooldown_hours)
+                sl_elapsed = eval_now - last_sl_ts
+                if sl_elapsed < sl_cooldown:
+                    remaining_hours = (
+                        int((sl_cooldown - sl_elapsed).total_seconds() // 3600) + 1
+                    )
+                    reject(
+                        RiskViolationCode.STOP_LOSS_COOLDOWN_ACTIVE,
+                        (
+                            f"STOP_LOSS cooldown active for '{signal.symbol}': "
+                            f"~{remaining_hours}h remaining of {self.config.sl_cooldown_hours}h after recent stop-loss."
+                        ),
+                    )
+
             requested_notional: Optional[Decimal] = None
 
             if portfolio.total_equity_quote <= Decimal("0"):
