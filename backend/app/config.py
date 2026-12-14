@@ -2,12 +2,16 @@
 
 import os
 from decimal import Decimal
-from typing import FrozenSet, Literal, Mapping, Optional
+from pathlib import Path
+from typing import Dict, FrozenSet, Literal, Mapping, Optional, Tuple, Union
 
-from dotenv import load_dotenv
+from dotenv import dotenv_values
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.models import RiskConfig
+
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+DEFAULT_ENV_FILE = BACKEND_DIR / ".env"
 
 
 def _parse_bool(raw: Optional[str], default: bool) -> bool:
@@ -28,6 +32,18 @@ def _parse_whitelist(raw: Optional[str]) -> FrozenSet[str]:
     if not items:
         raise ValueError("PAIR_WHITELIST must contain at least one trading pair.")
     return frozenset(items)
+
+
+def _parse_model_list(raw: Optional[str]) -> Tuple[str, ...]:
+    if raw is None or raw.strip() == "":
+        return ()
+    return tuple(item.strip() for item in raw.split(",") if item.strip())
+
+
+def _parse_optional_int(raw: Optional[str]) -> Optional[int]:
+    if raw is None or raw.strip() == "":
+        return None
+    return int(raw.strip())
 
 
 class Settings(BaseModel):
@@ -66,9 +82,14 @@ class Settings(BaseModel):
 
     llm_provider: Literal["mock", "gemini", "openai_compatible"] = "mock"
     llm_model: str = Field(default="mock-deterministic-v1", min_length=1)
+    llm_fallback_models: Tuple[str, ...] = ()
     llm_api_key: Optional[str] = Field(default=None)
     llm_base_url: Optional[str] = Field(default=None)
-    llm_timeout_seconds: float = Field(default=15.0, gt=0.0, le=120.0)
+    llm_timeout_seconds: float = Field(default=90.0, gt=0.0, le=300.0)
+    llm_max_output_tokens: int = Field(default=1024, ge=64, le=65536)
+    llm_thinking_budget: Optional[int] = Field(default=None, ge=0)
+    llm_symbol_delay_seconds: float = Field(default=3.0, ge=0.0, le=60.0)
+    max_daily_llm_calls: int = Field(default=30, ge=1)
     analysis_timeframe: str = Field(default="4h", min_length=1)
 
     scheduler_enabled: bool = False
@@ -160,11 +181,20 @@ class Settings(BaseModel):
         )
 
 
-def load_settings(env: Optional[Mapping[str, str]] = None) -> Settings:
-    """Load and validate Settings from provided mapping or OS environment."""
+def load_settings(
+    env: Optional[Mapping[str, str]] = None,
+    env_file: Optional[Union[str, Path]] = None,
+) -> Settings:
+    """Load and validate Settings from provided mapping or backend/.env + OS environment."""
     if env is None:
-        load_dotenv()
-        source: Mapping[str, str] = os.environ
+        target_env_file = Path(env_file) if env_file is not None else DEFAULT_ENV_FILE
+        merged: Dict[str, str] = {}
+        if target_env_file.is_file():
+            for key, value in dotenv_values(target_env_file).items():
+                if value is not None:
+                    merged[key] = value
+        merged.update(os.environ)
+        source: Mapping[str, str] = merged
     else:
         source = env
 
@@ -198,9 +228,14 @@ def load_settings(env: Optional[Mapping[str, str]] = None) -> Settings:
         ),
         llm_provider=source.get("LLM_PROVIDER", "mock"),
         llm_model=source.get("LLM_MODEL", "mock-deterministic-v1").strip(),
+        llm_fallback_models=_parse_model_list(source.get("LLM_FALLBACK_MODELS")),
         llm_api_key=source.get("LLM_API_KEY"),
         llm_base_url=source.get("LLM_BASE_URL"),
-        llm_timeout_seconds=float(source.get("LLM_TIMEOUT_SECONDS", "15")),
+        llm_timeout_seconds=float(source.get("LLM_TIMEOUT_SECONDS", "90")),
+        llm_max_output_tokens=int(source.get("LLM_MAX_OUTPUT_TOKENS", "1024")),
+        llm_thinking_budget=_parse_optional_int(source.get("LLM_THINKING_BUDGET")),
+        llm_symbol_delay_seconds=float(source.get("LLM_SYMBOL_DELAY_SECONDS", "3")),
+        max_daily_llm_calls=int(source.get("MAX_DAILY_LLM_CALLS", "30")),
         analysis_timeframe=source.get("ANALYSIS_TIMEFRAME", "4h").strip(),
         scheduler_enabled=_parse_bool(source.get("SCHEDULER_ENABLED"), default=False),
         monitor_interval_seconds=int(source.get("MONITOR_INTERVAL_SECONDS", "60")),

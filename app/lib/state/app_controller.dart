@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 
 import '../core/network/api_exceptions.dart';
@@ -36,13 +38,20 @@ class AppController extends ChangeNotifier {
     required this._storage,
     required this._apiService,
     AppUpdateService? updateService,
-  }) : _updateService = updateService ?? GitHubAppUpdateService();
+    Duration cyclePollInterval = const Duration(seconds: 3),
+  })  : _updateService = updateService ?? GitHubAppUpdateService(),
+        _pollInterval = cyclePollInterval;
 
   static const int _pageSize = 20;
 
   final ConfigStorage _storage;
   final TradingApiService _apiService;
   final AppUpdateService _updateService;
+  final Duration _pollInterval;
+
+  Timer? _cyclePollTimer;
+  bool _isPollingCycle = false;
+  bool _isDisposed = false;
 
   AppConnectionConfig _connection = const AppConnectionConfig(
     baseUrl: AppConnectionConfig.defaultBaseUrl,
@@ -92,6 +101,9 @@ class AppController extends ChangeNotifier {
 
   bool _isRunningAgentCycle = false;
   bool get isRunningAgentCycle => _isRunningAgentCycle;
+
+  bool _cycleRunning = false;
+  bool get isCycleRunning => _cycleRunning;
 
   bool _isTestingConnection = false;
   bool get isTestingConnection => _isTestingConnection;
@@ -196,6 +208,9 @@ class AppController extends ChangeNotifier {
       final runsPage = results[5] as PaginatedAgentRuns;
       _agentRuns = runsPage.items;
       _agentRunsTotal = runsPage.total;
+      _syncCycleRunning(
+        healthResult.cycleRunning || (_botConfig?.cycleRunning ?? false),
+      );
     } on UnauthorizedException catch (exc) {
       _isAuthError = true;
       _errorMessage = exc.message;
@@ -336,29 +351,85 @@ class AppController extends ChangeNotifier {
     }
   }
 
+  void _syncCycleRunning(bool running) {
+    _cycleRunning = running;
+    if (running) {
+      _startCyclePolling();
+    } else {
+      _stopCyclePolling();
+    }
+  }
+
+  void _startCyclePolling() {
+    if (_isDisposed || _cyclePollTimer != null) {
+      return;
+    }
+    _cyclePollTimer = Timer.periodic(_pollInterval, (_) {
+      unawaited(_pollCycleStatus());
+    });
+  }
+
+  void _stopCyclePolling() {
+    _cyclePollTimer?.cancel();
+    _cyclePollTimer = null;
+  }
+
+  Future<void> _pollCycleStatus() async {
+    if (_isDisposed || _isPollingCycle || !_cycleRunning) {
+      return;
+    }
+    _isPollingCycle = true;
+    try {
+      final latestHealth = await _apiService.getHealth();
+      if (_isDisposed) {
+        return;
+      }
+      _health = latestHealth;
+      if (!latestHealth.cycleRunning) {
+        _cycleRunning = false;
+        _stopCyclePolling();
+        await refreshAll();
+      } else {
+        notifyListeners();
+      }
+    } on ApiException {
+      // Keep polling silently on transient poll errors until manual refresh or completion.
+    } finally {
+      _isPollingCycle = false;
+    }
+  }
+
   Future<ActionFeedback> runAgentCycle({String? symbol}) async {
     _isRunningAgentCycle = true;
     notifyListeners();
     try {
-      final summary = await _apiService.runAgentCycle(symbol: symbol);
-      await refreshAll();
-      if (summary.killSwitchActive) {
+      final trigger = await _apiService.runAgentCycle(symbol: symbol);
+      _syncCycleRunning(true);
+      if (trigger.isAlreadyRunning) {
         return const ActionFeedback(
-          success: false,
-          message: 'Ciclo AI ignorado: Kill Switch está ativo.',
+          success: true,
+          message: 'Ciclo já em curso.',
         );
       }
-      return ActionFeedback(
+      return const ActionFeedback(
         success: true,
-        message:
-            'Ciclo AI (${summary.timeframe}) concluído: ${summary.items.length} pares avaliados.',
+        message: 'Ciclo AI iniciado em segundo plano.',
       );
     } on ApiException catch (exc) {
       return ActionFeedback(success: false, message: exc.message);
     } finally {
       _isRunningAgentCycle = false;
-      notifyListeners();
+      if (!_isDisposed) {
+        notifyListeners();
+      }
     }
+  }
+
+  @override
+  void dispose() {
+    _isDisposed = true;
+    _stopCyclePolling();
+    super.dispose();
   }
 
   Future<ActionFeedback> approveSignal(String signalId) async {

@@ -1,6 +1,7 @@
 """Offline tests for Phase 3: sanitizer, AI agent structured outputs, audit, scheduler, and revalidation."""
 
 import json
+import os
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -8,6 +9,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Dict, List
 
+import httpx
 import pytest
 from alembic import command
 from alembic.config import Config
@@ -20,9 +22,17 @@ from app.agent.context import (
     build_untrusted_news_block,
     sanitize_news_text,
 )
-from app.agent.providers import LLMProvider, LLMProviderError, LLMResponse, MockLLMProvider
+from app.agent.providers import (
+    SYSTEM_PROMPT,
+    GeminiLLMProvider,
+    LLMProvider,
+    LLMProviderError,
+    LLMResponse,
+    MockLLMProvider,
+    OpenAICompatibleLLMProvider,
+)
 from app.agent.runner import TradingAgentRunner
-from app.config import Settings
+from app.config import DEFAULT_ENV_FILE, Settings, load_settings
 from app.db.models import AgentRunRow, OrderRow, SignalRow
 from app.db.session import create_db_engine, create_session_factory, ensure_bot_config
 from app.execution.base import OrderRequest
@@ -54,6 +64,7 @@ def _make_settings(db_url: str, **overrides: Any) -> Settings:
         "database_url": db_url,
         "api_auth_token": AUTH_TOKEN,
         "llm_provider": "mock",
+        "llm_symbol_delay_seconds": 0.0,
         "scheduler_enabled": False,
         "max_approval_price_drift_pct": Decimal("0.02"),
     }
@@ -672,24 +683,31 @@ def test_approve_revalidates_price_drift_and_kill_switch_and_phase3_endpoints(
     )
     assert bad_sym.status_code == 400
 
-    # Run agent cycle for BTC/USDT -> creates PENDING_APPROVAL signal with ref=50000
+    # Run agent cycle for BTC/USDT -> returns 202 Accepted and BackgroundTasks completes it
     cycle_resp = client.post(
         "/api/v1/agent/run-cycle",
         headers=headers,
         json={"symbol": "BTC/USDT", "timeframe": "4h"},
     )
-    assert cycle_resp.status_code == 200
-    cycle_body = cycle_resp.json()
-    assert len(cycle_body["items"]) == 1
-    assert cycle_body["items"][0]["status"] == "SUCCESS"
-    assert cycle_body["items"][0]["signal_status"] == "PENDING_APPROVAL"
-    btc_signal_id = cycle_body["items"][0]["signal_id"]
+    assert cycle_resp.status_code == 202
+    assert cycle_resp.json() == {"status": "started"}
 
-    # Audit log endpoint returns the agent run
+    # Audit log endpoint returns the agent run with explicit UTC 'Z' timestamp
     runs_resp = client.get("/api/v1/agent/runs?limit=10&offset=0", headers=headers)
     assert runs_resp.status_code == 200
     assert runs_resp.json()["total"] == 1
-    assert runs_resp.json()["items"][0]["signal_id"] == btc_signal_id
+    first_run = runs_resp.json()["items"][0]
+    assert first_run["status"] == "SUCCESS"
+    assert first_run["created_at"].endswith("Z")
+    btc_signal_id = first_run["signal_id"]
+    assert btc_signal_id is not None
+
+    pending_sigs = client.get(
+        "/api/v1/signals?status=PENDING_APPROVAL", headers=headers
+    ).json()
+    assert pending_sigs["total"] == 1
+    assert pending_sigs["items"][0]["id"] == btc_signal_id
+    assert pending_sigs["items"][0]["created_at"].endswith("Z")
 
     # Price drifted +4% (> 2% max_approval_price_drift_pct) -> 409 and marks EXPIRED
     drift_approve = client.post(
@@ -719,8 +737,14 @@ def test_approve_revalidates_price_drift_and_kill_switch_and_phase3_endpoints(
         headers=headers,
         json={"symbol": "BTC/USDT", "timeframe": "4h"},
     )
-    assert cycle_resp2.status_code == 200
-    btc_signal_id_2 = cycle_resp2.json()["items"][0]["signal_id"]
+    assert cycle_resp2.status_code == 202
+    assert cycle_resp2.json() == {"status": "started"}
+
+    pending_sigs2 = client.get(
+        "/api/v1/signals?status=PENDING_APPROVAL", headers=headers
+    ).json()
+    assert pending_sigs2["total"] == 1
+    btc_signal_id_2 = pending_sigs2["items"][0]["id"]
 
     ks_resp = client.post(
         "/api/v1/config/kill-switch",
@@ -763,3 +787,534 @@ def test_approve_revalidates_price_drift_and_kill_switch_and_phase3_endpoints(
     unauth = client.get("/api/v1/signals")
     assert unauth.status_code == 401
     assert isinstance(unauth.json()["detail"], str)
+
+
+# ---------------------------------------------------------------------------
+# 6. Gemini Header Auth, HTTP Error Sanitization & Auto .env Loading
+# ---------------------------------------------------------------------------
+
+
+def test_gemini_provider_header_auth_normalized_url_and_payload() -> None:
+    captured_requests: List[httpx.Request] = []
+    secret_key = "test-gemini-secret-xyz-987"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_requests.append(request)
+        payload = json.dumps(
+            {
+                "action": "HOLD",
+                "symbol": "BTC/USDT",
+                "timeframe": "4h",
+                "confidence": 0.55,
+                "stop_loss_pct": None,
+                "take_profit_pct": None,
+                "position_size_pct": None,
+                "reasoning": "Consolidating near EMA20.",
+            }
+        )
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": payload}]}}]},
+        )
+
+    provider = GeminiLLMProvider(
+        api_key=secret_key,
+        model_name="/v1beta/models/gemini-2.5-flash:generateContent",
+        transport=httpx.MockTransport(handler),
+    )
+    response = provider.generate_signal(SYSTEM_PROMPT, {"symbol": "BTC/USDT"})
+
+    assert response.provider == "gemini"
+    assert response.model_name == "gemini-2.5-flash"
+    assert len(captured_requests) == 1
+
+    req = captured_requests[0]
+    assert req.url.scheme == "https"
+    assert req.url.host == "generativelanguage.googleapis.com"
+    assert req.url.path == "/v1beta/models/gemini-2.5-flash:generateContent"
+    assert req.url.query == b""
+    assert "key=" not in str(req.url)
+    assert secret_key not in str(req.url)
+    assert req.headers.get("x-goog-api-key") == secret_key
+
+    sent_body = json.loads(req.content.decode("utf-8"))
+    assert "additionalProperties" not in json.dumps(sent_body)
+    assert sent_body["generationConfig"]["responseMimeType"] == "application/json"
+
+
+def test_provider_http_errors_sanitized_in_agent_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_url = _setup_db(tmp_path, "provider_http_errors.db", monkeypatch)
+    settings = _make_settings(db_url, llm_provider="gemini", llm_model="gemini-2.5-flash")
+    engine = create_db_engine(db_url)
+    SessionFactory = create_session_factory(engine)
+    broker = PaperBroker(session_factory=SessionFactory, settings=settings)
+
+    ticker = TickerQuote(
+        symbol="BTC/USDT",
+        bid=Decimal("50000"),
+        ask=Decimal("50000"),
+        last=Decimal("50000"),
+    )
+    indicators = IndicatorSnapshot(
+        ema_20=Decimal("49500"),
+        ema_50=Decimal("48000"),
+        rsi_14=Decimal("58"),
+        atr_14=Decimal("900"),
+    )
+
+    gemini_secret = "AIzaTestSecretNeverLeak12345"
+    openai_secret = "sk-test-openai-secret-99999"
+
+    def gemini_404_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            404,
+            request=request,
+            json={
+                "error": {
+                    "code": 404,
+                    "message": "models/bad-model is not found for API version v1beta",
+                    "status": "NOT_FOUND",
+                }
+            },
+        )
+
+    def gemini_400_handler(request: httpx.Request) -> httpx.Response:
+        # Even if upstream echoes ?key= or the secret inside an error payload, it must be redacted and truncated.
+        long_tail = "X" * 500
+        return httpx.Response(
+            400,
+            request=request,
+            text=(
+                f"Bad request at ?key={gemini_secret} with header x-goog-api-key: {gemini_secret} "
+                f"invalid JSON schema detail {long_tail}"
+            ),
+        )
+
+    def openai_400_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            request=request,
+            text=f"Unsupported parameter; Authorization: Bearer {openai_secret}",
+        )
+
+    try:
+        runner_404 = TradingAgentRunner(
+            settings=settings,
+            broker=broker,
+            llm_provider=GeminiLLMProvider(
+                api_key=gemini_secret,
+                model_name="bad-model",
+                transport=httpx.MockTransport(gemini_404_handler),
+            ),
+        )
+        runner_400 = TradingAgentRunner(
+            settings=settings,
+            broker=broker,
+            llm_provider=GeminiLLMProvider(
+                api_key=gemini_secret,
+                model_name="gemini-2.5-flash",
+                transport=httpx.MockTransport(gemini_400_handler),
+            ),
+        )
+        runner_openai_400 = TradingAgentRunner(
+            settings=settings,
+            broker=broker,
+            llm_provider=OpenAICompatibleLLMProvider(
+                api_key=openai_secret,
+                model_name="gpt-4o-mini",
+                transport=httpx.MockTransport(openai_400_handler),
+            ),
+        )
+
+        with SessionFactory() as session:
+            out_404 = runner_404.run_for_symbol(
+                session=session,
+                symbol="BTC/USDT",
+                timeframe="4h",
+                ticker=ticker,
+                indicators=indicators,
+            )
+            out_400 = runner_400.run_for_symbol(
+                session=session,
+                symbol="BTC/USDT",
+                timeframe="4h",
+                ticker=ticker,
+                indicators=indicators,
+            )
+            out_oai = runner_openai_400.run_for_symbol(
+                session=session,
+                symbol="BTC/USDT",
+                timeframe="4h",
+                ticker=ticker,
+                indicators=indicators,
+            )
+            session.commit()
+
+            rows = list(
+                session.scalars(
+                    select(AgentRunRow).order_by(AgentRunRow.created_at.asc())
+                ).all()
+            )
+            assert len(rows) == 3
+
+            for out, expected_code, secret in (
+                (out_404, "404", gemini_secret),
+                (out_400, "400", gemini_secret),
+                (out_oai, "400", openai_secret),
+            ):
+                assert out.status == "PROVIDER_ERROR"
+                assert out.error_message is not None
+                assert f"HTTP {expected_code}" in out.error_message
+                assert secret not in out.error_message
+
+            assert "not found" in (out_404.error_message or "")
+            assert len(out_400.error_message or "") < 520
+            assert (out_400.error_message or "").endswith("...")
+            assert "?key=[REDACTED]" in (out_400.error_message or "")
+            assert "Bearer [REDACTED]" in (out_oai.error_message or "")
+    finally:
+        engine.dispose()
+
+
+def test_load_settings_automatically_reads_backend_dotenv_with_env_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert DEFAULT_ENV_FILE == BACKEND_DIR / ".env"
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\n".join(
+            [
+                "TRADING_MODE=PAPER",
+                "SCHEDULER_ENABLED=false",
+                "LLM_PROVIDER=gemini",
+                "LLM_MODEL=gemini-2.5-flash",
+                "LLM_API_KEY=from-dotenv-secret",
+                "API_AUTH_TOKEN=dotenv-token-123",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.delenv("LLM_PROVIDER", raising=False)
+    monkeypatch.delenv("LLM_MODEL", raising=False)
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
+    monkeypatch.delenv("API_AUTH_TOKEN", raising=False)
+
+    loaded = load_settings(env_file=env_file)
+    assert loaded.trading_mode == "PAPER"
+    assert loaded.scheduler_enabled is False
+    assert loaded.llm_provider == "gemini"
+    assert loaded.llm_model == "gemini-2.5-flash"
+    assert loaded.llm_api_key == "from-dotenv-secret"
+    assert loaded.api_auth_token == "dotenv-token-123"
+    assert "API_AUTH_TOKEN" not in os.environ
+
+    # Explicit OS environment overrides values in .env
+    monkeypatch.setenv("LLM_MODEL", "gemini-2.5-pro")
+    overridden = load_settings(env_file=env_file)
+    assert overridden.llm_model == "gemini-2.5-pro"
+
+
+# ---------------------------------------------------------------------------
+# 7. Async 202 Cycle Lock, Retries/Fallback, Daily LLM Cap & Usage Metadata
+# ---------------------------------------------------------------------------
+
+
+def test_run_cycle_returns_202_started_and_already_running_with_cycle_running_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_url = _setup_db(tmp_path, "async_202_lock.db", monkeypatch)
+    settings = _make_settings(db_url)
+    market_data = MarketDataProvider(
+        exchange_id="binance",
+        whitelist_symbols=settings.pair_whitelist,
+        exchange_client=_FakeCcxtExchange(
+            {
+                "BTC/USDT": Decimal("50000"),
+                "ETH/USDT": Decimal("3000"),
+                "SOL/USDT": Decimal("100"),
+            }
+        ),
+    )
+    app = create_app(
+        settings=settings,
+        market_data_provider=market_data,
+        llm_provider=MockLLMProvider(),
+        context_provider=_InjectedExternalContextProvider(),
+    )
+    client = TestClient(app)
+    headers = {"Authorization": f"Bearer {AUTH_TOKEN}"}
+
+    assert client.get("/health").json()["cycle_running"] is False
+    assert client.get("/api/v1/config", headers=headers).json()["cycle_running"] is False
+
+    # Simulate an active background analysis cycle holding the scheduler lock
+    assert app.state.scheduler.reserve_analysis_cycle() is True
+    try:
+        assert client.get("/health").json()["cycle_running"] is True
+        assert (
+            client.get("/api/v1/config", headers=headers).json()["cycle_running"]
+            is True
+        )
+
+        dup_resp = client.post("/api/v1/agent/run-cycle", headers=headers)
+        assert dup_resp.status_code == 202
+        assert dup_resp.json() == {"status": "already_running"}
+    finally:
+        app.state.scheduler.release_analysis_cycle()
+
+    assert client.get("/health").json()["cycle_running"] is False
+
+    started_resp = client.post("/api/v1/agent/run-cycle", headers=headers)
+    assert started_resp.status_code == 202
+    assert started_resp.json() == {"status": "started"}
+    assert client.get("/health").json()["cycle_running"] is False
+
+    runs = client.get("/api/v1/agent/runs?limit=10&offset=0", headers=headers).json()
+    assert runs["total"] == 3
+
+
+def test_gemini_retries_503_429_timeout_fallback_thinking_budget_and_usage_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_url = _setup_db(tmp_path, "gemini_retry_fallback.db", monkeypatch)
+    settings = _make_settings(
+        db_url,
+        llm_provider="gemini",
+        llm_model="gemini-2.5-pro",
+        llm_fallback_models=("gemini-2.5-flash",),
+        llm_timeout_seconds=90.0,
+        llm_max_output_tokens=1024,
+        llm_thinking_budget=None,
+    )
+    assert "pt-PT" in SYSTEM_PROMPT
+    assert "EMA20" in SYSTEM_PROMPT
+
+    attempts: List[str] = []
+    sent_bodies: List[Dict[str, Any]] = []
+    sleep_calls: List[float] = []
+
+    def transport_handler(request: httpx.Request) -> httpx.Response:
+        attempts.append(request.url.path)
+        sent_bodies.append(json.loads(request.content.decode("utf-8")))
+
+        if "gemini-2.5-pro" in request.url.path:
+            pro_attempt = sum(1 for p in attempts if "gemini-2.5-pro" in p)
+            if pro_attempt == 1:
+                return httpx.Response(503, request=request, text="Service unavailable")
+            if pro_attempt == 2:
+                return httpx.Response(429, request=request, text="Rate limited")
+            raise httpx.ReadTimeout("Simulated read timeout", request=request)
+
+        # Fallback model gemini-2.5-flash succeeds with thought part + final JSON + usageMetadata
+        payload = json.dumps(
+            {
+                "action": "HOLD",
+                "symbol": "BTC/USDT",
+                "timeframe": "4h",
+                "confidence": 0.58,
+                "stop_loss_pct": None,
+                "take_profit_pct": None,
+                "position_size_pct": None,
+                "reasoning": "Consolidação entre EMA20 e EMA50 com RSI neutro.",
+            }
+        )
+        return httpx.Response(
+            200,
+            request=request,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {"text": "internal reasoning", "thought": True},
+                                {"text": payload},
+                            ]
+                        }
+                    }
+                ],
+                "usageMetadata": {
+                    "promptTokenCount": 820,
+                    "candidatesTokenCount": 140,
+                    "thoughtsTokenCount": 460,
+                    "totalTokenCount": 1420,
+                },
+            },
+        )
+
+    provider_no_budget = GeminiLLMProvider(
+        api_key="test-key-secret",
+        model_name=settings.llm_model,
+        fallback_models=settings.llm_fallback_models,
+        timeout_seconds=settings.llm_timeout_seconds,
+        max_output_tokens=settings.llm_max_output_tokens,
+        thinking_budget=settings.llm_thinking_budget,
+        retry_delays=(3.0, 6.0),
+        sleep_fn=sleep_calls.append,
+        transport=httpx.MockTransport(transport_handler),
+    )
+
+    market_data = MarketDataProvider(
+        exchange_id="binance",
+        whitelist_symbols=settings.pair_whitelist,
+        exchange_client=_FakeCcxtExchange(
+            {
+                "BTC/USDT": Decimal("50000"),
+                "ETH/USDT": Decimal("3000"),
+                "SOL/USDT": Decimal("100"),
+            }
+        ),
+    )
+    app = create_app(
+        settings=settings,
+        market_data_provider=market_data,
+        llm_provider=provider_no_budget,
+        context_provider=_InjectedExternalContextProvider(),
+    )
+    client = TestClient(app)
+    headers = {"Authorization": f"Bearer {AUTH_TOKEN}"}
+
+    resp = client.post(
+        "/api/v1/agent/run-cycle",
+        headers=headers,
+        json={"symbol": "BTC/USDT", "timeframe": "4h"},
+    )
+    assert resp.status_code == 202
+    assert resp.json() == {"status": "started"}
+
+    # 3 attempts on primary (initial + 2 retries [3.0, 6.0]), then 1 on fallback
+    assert len(attempts) == 4
+    assert sum(1 for p in attempts if "gemini-2.5-pro" in p) == 3
+    assert sum(1 for p in attempts if "gemini-2.5-flash" in p) == 1
+    assert sleep_calls == [3.0, 6.0]
+
+    # When thinking_budget=None, thinkingConfig is omitted; maxOutputTokens=1024
+    gen_cfg = sent_bodies[0]["generationConfig"]
+    assert gen_cfg["maxOutputTokens"] == 1024
+    assert "thinkingConfig" not in gen_cfg
+
+    runs = client.get("/api/v1/agent/runs", headers=headers).json()["items"]
+    assert len(runs) == 1
+    run_item = runs[0]
+    assert run_item["status"] == "SUCCESS"
+    assert run_item["model_name"] == "gemini-2.5-flash"
+    assert run_item["prompt_tokens"] == 820
+    assert run_item["output_tokens"] == 140
+    assert run_item["thoughts_tokens"] == 460
+    assert run_item["total_tokens"] == 1420
+
+    # Verify thinkingConfig IS included when thinking_budget >= 0
+    captured_budget_bodies: List[Dict[str, Any]] = []
+
+    def ok_handler(request: httpx.Request) -> httpx.Response:
+        captured_budget_bodies.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            request=request,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": json.dumps(
+                                        {
+                                            "action": "HOLD",
+                                            "symbol": "BTC/USDT",
+                                            "timeframe": "4h",
+                                            "confidence": 0.5,
+                                            "stop_loss_pct": None,
+                                            "take_profit_pct": None,
+                                            "position_size_pct": None,
+                                            "reasoning": "Mercado neutro.",
+                                        }
+                                    )
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+
+    provider_with_budget = GeminiLLMProvider(
+        api_key="test-key-secret",
+        model_name="gemini-2.5-flash",
+        thinking_budget=256,
+        transport=httpx.MockTransport(ok_handler),
+    )
+    provider_with_budget.generate_signal(SYSTEM_PROMPT, {"symbol": "BTC/USDT"})
+    assert (
+        captured_budget_bodies[0]["generationConfig"]["thinkingConfig"][
+            "thinkingBudget"
+        ]
+        == 256
+    )
+
+
+def test_daily_llm_call_limit_and_symbol_delay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_url = _setup_db(tmp_path, "daily_llm_cap.db", monkeypatch)
+    settings = _make_settings(
+        db_url,
+        llm_symbol_delay_seconds=3.0,
+        max_daily_llm_calls=2,
+    )
+    engine = create_db_engine(db_url)
+    SessionFactory = create_session_factory(engine)
+    broker = PaperBroker(session_factory=SessionFactory, settings=settings)
+    market_data = MarketDataProvider(
+        exchange_id="binance",
+        whitelist_symbols=settings.pair_whitelist,
+        exchange_client=_FakeCcxtExchange(
+            {
+                "BTC/USDT": Decimal("50000"),
+                "ETH/USDT": Decimal("3000"),
+                "SOL/USDT": Decimal("100"),
+            }
+        ),
+    )
+    counting_llm = _CountingMockLLMProvider()
+    sleep_calls: List[float] = []
+    runner = TradingAgentRunner(
+        settings=settings,
+        broker=broker,
+        llm_provider=counting_llm,
+        context_collector=SafeContextCollector(
+            provider=_InjectedExternalContextProvider()
+        ),
+        sleep_fn=sleep_calls.append,
+    )
+    scheduler = TradingScheduler(
+        settings=settings,
+        session_factory=SessionFactory,
+        broker=broker,
+        market_data=market_data,
+        agent_runner=runner,
+    )
+
+    try:
+        # Whitelist has 3 symbols (BTC/USDT, ETH/USDT, SOL/USDT) while max_daily_llm_calls=2:
+        # first 2 call the LLM (with 1 symbol delay between symbol 0 and symbol 1),
+        # 3rd hits daily cap -> SKIPPED without calling the LLM.
+        res = scheduler.run_analysis_cycle()
+        assert res.skipped_locked is False
+        assert len(res.items) == 3
+        assert counting_llm.calls == 2
+        assert sleep_calls == [3.0, 3.0]
+        assert sum(1 for item in res.items if item.status == "SUCCESS") == 2
+        skipped_items = [item for item in res.items if item.status == "SKIPPED"]
+        assert len(skipped_items) == 1
+        assert "daily LLM call limit" in (skipped_items[0].error_message or "")
+
+        # Running another cycle on the same UTC day skips all 3 immediately
+        res_2 = scheduler.run_analysis_cycle()
+        assert counting_llm.calls == 2
+        assert all(item.status == "SKIPPED" for item in res_2.items)
+        assert sleep_calls == [3.0, 3.0]
+    finally:
+        engine.dispose()

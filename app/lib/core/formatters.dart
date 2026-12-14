@@ -144,6 +144,39 @@ String formatRemainingTtl(DateTime? expiresAt, {DateTime? now}) {
   return 'Expira em ${diff.inHours}h ${remMinutes}m';
 }
 
+DateTime? parseUtcDateTime(dynamic value) {
+  if (value == null) {
+    return null;
+  }
+  var raw = value.toString().trim();
+  if (raw.isEmpty) {
+    return null;
+  }
+  final hasTz = RegExp(
+    r'(Z|[+-]\d{2}:?\d{2})$',
+    caseSensitive: false,
+  ).hasMatch(raw);
+  if (!hasTz) {
+    raw = '${raw.replaceFirst(' ', 'T')}Z';
+  }
+  return DateTime.tryParse(raw)?.toUtc();
+}
+
+String formatTokenCount(int? totalTokens) {
+  if (totalTokens == null) {
+    return '--';
+  }
+  if (totalTokens >= 1000) {
+    final k = totalTokens / 1000.0;
+    final raw = k >= 10 ? k.toStringAsFixed(0) : k.toStringAsFixed(1);
+    final compact = raw.endsWith('.0')
+        ? raw.substring(0, raw.length - 2)
+        : raw;
+    return '${compact}k tok';
+  }
+  return '$totalTokens tok';
+}
+
 String formatShortDateTime(DateTime? dt) {
   if (dt == null) {
     return '--';

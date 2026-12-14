@@ -449,6 +449,39 @@ class DashboardScreen extends StatelessWidget {
                         ),
                       ),
                       const SizedBox(height: 10),
+                      if (controller.isCycleRunning) ...[
+                        Container(
+                          key: const Key('cycle_running_indicator'),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 8,
+                          ),
+                          decoration: BoxDecoration(
+                            color: theme.colorScheme.primaryContainer
+                                .withValues(alpha: 0.45),
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: Row(
+                            children: [
+                              const SizedBox(
+                                width: 14,
+                                height: 14,
+                                child: CircularProgressIndicator(strokeWidth: 2),
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  'Análise AI em curso em segundo plano...',
+                                  style: theme.textTheme.bodySmall?.copyWith(
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(height: 10),
+                      ],
                       Row(
                         children: [
                           Expanded(
@@ -483,13 +516,15 @@ class DashboardScreen extends StatelessWidget {
                             child: FilledButton.tonalIcon(
                               key: const Key('run_agent_cycle_button'),
                               onPressed: !controller.isConfigured ||
-                                      controller.isRunningAgentCycle
+                                      controller.isRunningAgentCycle ||
+                                      controller.isCycleRunning
                                   ? null
                                   : () => _runAgentCycle(context),
                               style: FilledButton.styleFrom(
                                 minimumSize: const Size(0, 42),
                               ),
-                              icon: controller.isRunningAgentCycle
+                              icon: controller.isRunningAgentCycle ||
+                                      controller.isCycleRunning
                                   ? const SizedBox(
                                       width: 14,
                                       height: 14,

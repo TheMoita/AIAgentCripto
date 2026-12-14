@@ -2,10 +2,11 @@
 
 import json
 import time
-from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable, Dict, Optional
 
 from pydantic import BaseModel, ConfigDict, ValidationError
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.agent.context import SafeContextCollector
@@ -24,6 +25,12 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _ensure_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
 class AgentRunOutcome(BaseModel):
     """Summary of one AI agent run for a symbol/timeframe."""
 
@@ -36,6 +43,10 @@ class AgentRunOutcome(BaseModel):
     model_name: str
     status: str
     latency_ms: int
+    prompt_tokens: Optional[int] = None
+    output_tokens: Optional[int] = None
+    thoughts_tokens: Optional[int] = None
+    total_tokens: Optional[int] = None
     signal_id: Optional[str] = None
     signal_status: Optional[str] = None
     error_message: Optional[str] = None
@@ -50,11 +61,36 @@ class TradingAgentRunner:
         broker: PaperBroker,
         llm_provider: LLMProvider,
         context_collector: Optional[SafeContextCollector] = None,
+        sleep_fn: Optional[Callable[[float], None]] = None,
     ) -> None:
         self._settings = settings
         self._broker = broker
         self._llm = llm_provider
         self._context_collector = context_collector or SafeContextCollector()
+        self._sleep_fn = sleep_fn or time.sleep
+
+    def pause_between_symbols(self) -> None:
+        """Wait configured delay between consecutive symbol LLM calls."""
+        if self._settings.llm_symbol_delay_seconds > 0:
+            self._sleep_fn(self._settings.llm_symbol_delay_seconds)
+
+    def count_daily_llm_calls(
+        self, session: Session, now: Optional[datetime] = None
+    ) -> int:
+        """Count effective LLM calls (non-SKIPPED agent_runs) in the current UTC day."""
+        eval_now = _ensure_utc(now or _utcnow())
+        day_start = datetime(
+            eval_now.year, eval_now.month, eval_now.day, tzinfo=timezone.utc
+        )
+        day_end = day_start + timedelta(days=1)
+        count = session.scalar(
+            select(func.count(AgentRunRow.id)).where(
+                AgentRunRow.status != "SKIPPED",
+                AgentRunRow.created_at >= day_start,
+                AgentRunRow.created_at < day_end,
+            )
+        )
+        return int(count or 0)
 
     @property
     def provider_name(self) -> str:
@@ -140,8 +176,45 @@ class TradingAgentRunner:
         now: Optional[datetime] = None,
     ) -> AgentRunOutcome:
         """Invoke LLMProvider, strictly validate JSON, log AgentRunRow, and route through RiskEngine."""
-        eval_now = now or _utcnow()
+        eval_now = _ensure_utc(now or _utcnow())
         bot_config = ensure_bot_config(session, self._settings)
+
+        used_daily_calls = self.count_daily_llm_calls(session, now=eval_now)
+        if used_daily_calls >= self._settings.max_daily_llm_calls:
+            skip_msg = (
+                f"Skipped: daily LLM call limit reached "
+                f"({used_daily_calls}/{self._settings.max_daily_llm_calls} UTC)."
+            )
+            run_row = AgentRunRow(
+                symbol=symbol,
+                timeframe=timeframe,
+                provider=self._llm.provider_name,
+                model_name=self._llm.model_name,
+                status="SKIPPED",
+                latency_ms=0,
+                input_context_json={
+                    "symbol": symbol,
+                    "timeframe": timeframe,
+                    "daily_llm_calls": used_daily_calls,
+                    "max_daily_llm_calls": self._settings.max_daily_llm_calls,
+                },
+                raw_output_text=None,
+                error_message=skip_msg,
+                signal_id=None,
+                created_at=eval_now,
+            )
+            session.add(run_row)
+            session.flush()
+            return AgentRunOutcome(
+                agent_run_id=run_row.id,
+                symbol=symbol,
+                timeframe=timeframe,
+                provider=run_row.provider,
+                model_name=run_row.model_name,
+                status=run_row.status,
+                latency_ms=0,
+                error_message=run_row.error_message,
+            )
 
         positions = self._broker.get_open_positions(
             tickers={symbol: ticker}, session=session
@@ -162,11 +235,12 @@ class TradingAgentRunner:
             llm_response = self._llm.generate_signal(SYSTEM_PROMPT, input_context)
         except LLMProviderError as exc:
             latency_ms = max(0, int((time.monotonic() - start) * 1000))
+            failed_model = exc.model_name or self._llm.model_name
             run_row = AgentRunRow(
                 symbol=symbol,
                 timeframe=timeframe,
                 provider=self._llm.provider_name,
-                model_name=self._llm.model_name,
+                model_name=failed_model,
                 status="PROVIDER_ERROR",
                 latency_ms=latency_ms,
                 input_context_json=input_context,
@@ -205,6 +279,10 @@ class TradingAgentRunner:
                 input_context_json=input_context,
                 raw_output_text=llm_response.raw_text,
                 error_message=str(exc),
+                prompt_tokens=llm_response.prompt_tokens,
+                output_tokens=llm_response.output_tokens,
+                thoughts_tokens=llm_response.thoughts_tokens,
+                total_tokens=llm_response.total_tokens,
                 signal_id=None,
                 created_at=eval_now,
             )
@@ -218,6 +296,10 @@ class TradingAgentRunner:
                 model_name=run_row.model_name,
                 status=run_row.status,
                 latency_ms=run_row.latency_ms,
+                prompt_tokens=run_row.prompt_tokens,
+                output_tokens=run_row.output_tokens,
+                thoughts_tokens=run_row.thoughts_tokens,
+                total_tokens=run_row.total_tokens,
                 error_message=run_row.error_message,
             )
 
@@ -244,6 +326,10 @@ class TradingAgentRunner:
             input_context_json=input_context,
             raw_output_text=llm_response.raw_text,
             error_message=None,
+            prompt_tokens=llm_response.prompt_tokens,
+            output_tokens=llm_response.output_tokens,
+            thoughts_tokens=llm_response.thoughts_tokens,
+            total_tokens=llm_response.total_tokens,
             signal_id=signal_row.id,
             created_at=eval_now,
         )
@@ -258,6 +344,10 @@ class TradingAgentRunner:
             model_name=run_row.model_name,
             status=run_row.status,
             latency_ms=run_row.latency_ms,
+            prompt_tokens=run_row.prompt_tokens,
+            output_tokens=run_row.output_tokens,
+            thoughts_tokens=run_row.thoughts_tokens,
+            total_tokens=run_row.total_tokens,
             signal_id=signal_row.id,
             signal_status=signal_row.status,
             error_message=None,

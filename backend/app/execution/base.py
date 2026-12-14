@@ -1,14 +1,34 @@
 """Abstract ExecutionBroker interface and Decimal execution models."""
 
 from abc import ABC, abstractmethod
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Dict, List, Literal, Optional
+from typing_extensions import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, PlainSerializer, field_validator
 
 from app.market_data import TickerQuote
 from app.models import _normalize_symbol
+
+
+def ensure_utc_datetime(value: datetime) -> datetime:
+    """Normalize naive/offset datetimes to explicit UTC."""
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def serialize_utc_datetime(value: datetime) -> str:
+    """Serialize datetime as RFC 3339 / ISO-8601 UTC string with trailing Z."""
+    return ensure_utc_datetime(value).isoformat().replace("+00:00", "Z")
+
+
+UtcDateTime = Annotated[
+    datetime,
+    AfterValidator(ensure_utc_datetime),
+    PlainSerializer(serialize_utc_datetime, return_type=str, when_used="json"),
+]
 
 
 class BrokerExecutionError(Exception):
@@ -67,7 +87,7 @@ class ExecutionResult(BaseModel):
     fee: Decimal
     fee_currency: str
     realized_pnl_quote: Optional[Decimal] = None
-    filled_at: datetime
+    filled_at: UtcDateTime
 
 
 class OpenPositionView(BaseModel):
@@ -85,7 +105,7 @@ class OpenPositionView(BaseModel):
     unrealized_pnl_quote: Decimal
     stop_loss_price: Optional[Decimal] = None
     take_profit_price: Optional[Decimal] = None
-    opened_at: datetime
+    opened_at: UtcDateTime
 
 
 class BalanceSnapshot(BaseModel):

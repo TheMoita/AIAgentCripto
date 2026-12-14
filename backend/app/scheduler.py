@@ -72,6 +72,34 @@ class TradingScheduler:
     def is_running(self) -> bool:
         return any(t.is_alive() for t in self._threads)
 
+    @property
+    def is_analysis_running(self) -> bool:
+        return self._analysis_lock.locked()
+
+    def validate_analysis_symbol(self, symbol: Optional[str]) -> Optional[str]:
+        """Validate requested symbol against bot_config whitelist before background scheduling."""
+        if symbol is None:
+            return None
+        with self._session_factory() as session:
+            bot_config = ensure_bot_config(session, self._settings)
+            whitelist = [_normalize_symbol(item) for item in bot_config.pair_whitelist]
+            session.commit()
+        norm_symbol = _normalize_symbol(symbol)
+        if norm_symbol not in whitelist:
+            raise ValueError(
+                f"Symbol '{norm_symbol}' is not in bot_config pair_whitelist."
+            )
+        return norm_symbol
+
+    def reserve_analysis_cycle(self) -> bool:
+        """Acquire non-blocking analysis lock prior to launching a background task."""
+        return self._analysis_lock.acquire(blocking=False)
+
+    def release_analysis_cycle(self) -> None:
+        """Release analysis lock if currently held."""
+        if self._analysis_lock.locked():
+            self._analysis_lock.release()
+
     def start(self) -> None:
         """Start daemon threads for monitor_job and analysis_job if not already running."""
         if self.is_running:
@@ -175,120 +203,152 @@ class TradingScheduler:
             )
 
         try:
-            eval_now = now or _utcnow()
-            with self._session_factory() as session:
-                bot_config = ensure_bot_config(session, self._settings)
-                whitelist = [
-                    _normalize_symbol(item) for item in bot_config.pair_whitelist
-                ]
+            return self._run_analysis_cycle_locked(
+                symbol=symbol,
+                timeframe=target_timeframe,
+                now=now,
+            )
+        finally:
+            self._analysis_lock.release()
 
-                if symbol is not None:
-                    norm_symbol = _normalize_symbol(symbol)
-                    if norm_symbol not in whitelist:
-                        raise ValueError(
-                            f"Symbol '{norm_symbol}' is not in bot_config pair_whitelist."
-                        )
-                    target_symbols = [norm_symbol]
-                else:
-                    target_symbols = whitelist
+    def run_reserved_analysis_cycle(
+        self,
+        symbol: Optional[str] = None,
+        timeframe: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> AnalysisCycleResult:
+        """Execute an analysis cycle whose lock was already acquired via reserve_analysis_cycle."""
+        target_timeframe = (timeframe or self._settings.analysis_timeframe).strip()
+        try:
+            return self._run_analysis_cycle_locked(
+                symbol=symbol,
+                timeframe=target_timeframe,
+                now=now,
+            )
+        finally:
+            self._analysis_lock.release()
 
-                outcomes: List[AgentRunOutcome] = []
+    def _run_analysis_cycle_locked(
+        self,
+        symbol: Optional[str] = None,
+        timeframe: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> AnalysisCycleResult:
+        target_timeframe = (timeframe or self._settings.analysis_timeframe).strip()
+        eval_now = now or _utcnow()
+        with self._session_factory() as session:
+            bot_config = ensure_bot_config(session, self._settings)
+            whitelist = [
+                _normalize_symbol(item) for item in bot_config.pair_whitelist
+            ]
 
-                if bot_config.kill_switch:
-                    for sym in target_symbols:
-                        run_row = AgentRunRow(
-                            symbol=sym,
-                            timeframe=target_timeframe,
-                            provider=self._agent_runner.provider_name,
-                            model_name=self._agent_runner.model_name,
-                            status="SKIPPED",
-                            latency_ms=0,
-                            input_context_json={"kill_switch": True},
-                            raw_output_text=None,
-                            error_message="Skipped: kill_switch is active.",
-                            signal_id=None,
-                            created_at=eval_now,
-                        )
-                        session.add(run_row)
-                        session.flush()
-                        outcomes.append(
-                            AgentRunOutcome(
-                                agent_run_id=run_row.id,
-                                symbol=sym,
-                                timeframe=target_timeframe,
-                                provider=run_row.provider,
-                                model_name=run_row.model_name,
-                                status=run_row.status,
-                                latency_ms=0,
-                                error_message=run_row.error_message,
-                            )
-                        )
-                    session.commit()
-                    return AnalysisCycleResult(
-                        skipped_locked=False,
-                        kill_switch_active=True,
-                        timeframe=target_timeframe,
-                        items=outcomes,
+            if symbol is not None:
+                norm_symbol = _normalize_symbol(symbol)
+                if norm_symbol not in whitelist:
+                    raise ValueError(
+                        f"Symbol '{norm_symbol}' is not in bot_config pair_whitelist."
                     )
+                target_symbols = [norm_symbol]
+            else:
+                target_symbols = whitelist
 
-                session.commit()
+            outcomes: List[AgentRunOutcome] = []
 
+            if bot_config.kill_switch:
                 for sym in target_symbols:
-                    try:
-                        candles = self._market_data.fetch_ohlcv(
-                            sym, timeframe=target_timeframe, limit=100
-                        )
-                        ticker = self._market_data.fetch_ticker(sym)
-                        indicators = compute_indicators(candles)
-                        outcome = self._agent_runner.run_for_symbol(
-                            session=session,
+                    run_row = AgentRunRow(
+                        symbol=sym,
+                        timeframe=target_timeframe,
+                        provider=self._agent_runner.provider_name,
+                        model_name=self._agent_runner.model_name,
+                        status="SKIPPED",
+                        latency_ms=0,
+                        input_context_json={"kill_switch": True},
+                        raw_output_text=None,
+                        error_message="Skipped: kill_switch is active.",
+                        signal_id=None,
+                        created_at=eval_now,
+                    )
+                    session.add(run_row)
+                    session.flush()
+                    outcomes.append(
+                        AgentRunOutcome(
+                            agent_run_id=run_row.id,
                             symbol=sym,
                             timeframe=target_timeframe,
-                            ticker=ticker,
-                            indicators=indicators,
-                            market_data=self._market_data,
-                            now=eval_now,
-                        )
-                        session.commit()
-                        outcomes.append(outcome)
-                    except Exception as exc:
-                        session.rollback()
-                        run_row = AgentRunRow(
-                            symbol=sym,
-                            timeframe=target_timeframe,
-                            provider=self._agent_runner.provider_name,
-                            model_name=self._agent_runner.model_name,
-                            status="PROVIDER_ERROR",
+                            provider=run_row.provider,
+                            model_name=run_row.model_name,
+                            status=run_row.status,
                             latency_ms=0,
-                            input_context_json={
-                                "symbol": sym,
-                                "timeframe": target_timeframe,
-                            },
-                            raw_output_text=None,
-                            error_message=f"Market data or execution error: {exc}",
-                            signal_id=None,
-                            created_at=eval_now,
+                            error_message=run_row.error_message,
                         )
-                        session.add(run_row)
-                        session.commit()
-                        outcomes.append(
-                            AgentRunOutcome(
-                                agent_run_id=run_row.id,
-                                symbol=sym,
-                                timeframe=target_timeframe,
-                                provider=run_row.provider,
-                                model_name=run_row.model_name,
-                                status=run_row.status,
-                                latency_ms=0,
-                                error_message=run_row.error_message,
-                            )
-                        )
-
+                    )
+                session.commit()
                 return AnalysisCycleResult(
                     skipped_locked=False,
-                    kill_switch_active=False,
+                    kill_switch_active=True,
                     timeframe=target_timeframe,
                     items=outcomes,
                 )
-        finally:
-            self._analysis_lock.release()
+
+            session.commit()
+
+            for idx, sym in enumerate(target_symbols):
+                if idx > 0 and outcomes and outcomes[-1].status != "SKIPPED":
+                    self._agent_runner.pause_between_symbols()
+                try:
+                    candles = self._market_data.fetch_ohlcv(
+                        sym, timeframe=target_timeframe, limit=100
+                    )
+                    ticker = self._market_data.fetch_ticker(sym)
+                    indicators = compute_indicators(candles)
+                    outcome = self._agent_runner.run_for_symbol(
+                        session=session,
+                        symbol=sym,
+                        timeframe=target_timeframe,
+                        ticker=ticker,
+                        indicators=indicators,
+                        market_data=self._market_data,
+                        now=now,
+                    )
+                    session.commit()
+                    outcomes.append(outcome)
+                except Exception as exc:
+                    session.rollback()
+                    run_row = AgentRunRow(
+                        symbol=sym,
+                        timeframe=target_timeframe,
+                        provider=self._agent_runner.provider_name,
+                        model_name=self._agent_runner.model_name,
+                        status="PROVIDER_ERROR",
+                        latency_ms=0,
+                        input_context_json={
+                            "symbol": sym,
+                            "timeframe": target_timeframe,
+                        },
+                        raw_output_text=None,
+                        error_message=f"Market data or execution error: {exc}",
+                        signal_id=None,
+                        created_at=eval_now,
+                    )
+                    session.add(run_row)
+                    session.commit()
+                    outcomes.append(
+                        AgentRunOutcome(
+                            agent_run_id=run_row.id,
+                            symbol=sym,
+                            timeframe=target_timeframe,
+                            provider=run_row.provider,
+                            model_name=run_row.model_name,
+                            status=run_row.status,
+                            latency_ms=0,
+                            error_message=run_row.error_message,
+                        )
+                    )
+
+            return AnalysisCycleResult(
+                skipped_locked=False,
+                kill_switch_active=False,
+                timeframe=target_timeframe,
+                items=outcomes,
+            )

@@ -1,9 +1,11 @@
 """Configurable LLMProvider interface with deterministic offline MockLLMProvider."""
 
 import json
+import re
 import time
 from abc import ABC, abstractmethod
-from typing import Any, Callable, Dict, Optional, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Union
+from urllib.parse import quote
 
 import httpx
 from pydantic import BaseModel, ConfigDict
@@ -19,13 +21,114 @@ SYSTEM_PROMPT = (
     "Return ONLY one strict JSON object matching: "
     '{"action":"BUY|SELL|HOLD","symbol":"BASE/QUOTE","timeframe":"4h","confidence":0.0..1.0,'
     '"stop_loss_pct":decimal|null,"take_profit_pct":decimal|null,"position_size_pct":decimal|null,'
-    '"reasoning":"concise justification"}. '
+    '"reasoning":"justificação concisa em Português de Portugal (pt-PT)"}. '
+    "Keep all JSON keys, enum values (BUY, SELL, HOLD) and technical abbreviations "
+    "(EMA20, EMA50, RSI, ATR) intact, and write the \"reasoning\" field concisely in "
+    "European Portuguese (Português de Portugal, pt-PT). "
     "If unsure, choose HOLD."
 )
 
 
+_QUERY_SECRET_RE = re.compile(
+    r"([?&](?:key|api_key|apikey|token|access_token)=)([^&\s'\"<>]+)",
+    re.IGNORECASE,
+)
+_HEADER_SECRET_RE = re.compile(
+    r"((?:x-goog-api-key|authorization)\s*:\s*(?:Bearer\s+)?)([^\s'\",;]+)",
+    re.IGNORECASE,
+)
+
+
+def _normalize_gemini_model_name(model_name: str) -> str:
+    """Normalize Gemini model ID so endpoint path never duplicates v1beta/ or models/."""
+    normalized = model_name.strip().lstrip("/")
+    if normalized.startswith("v1beta/"):
+        normalized = normalized[len("v1beta/") :]
+    if normalized.startswith("models/"):
+        normalized = normalized[len("models/") :]
+    if normalized.endswith(":generateContent"):
+        normalized = normalized[: -len(":generateContent")]
+    normalized = normalized.strip("/")
+    return normalized or model_name.strip()
+
+
+def _sanitize_error_text(
+    text: str,
+    secrets: Sequence[Optional[str]] = (),
+    max_len: int = 400,
+) -> str:
+    """Redact credentials in query strings, headers, or bodies and truncate safely."""
+    cleaned = _QUERY_SECRET_RE.sub(r"\1[REDACTED]", text)
+    cleaned = _HEADER_SECRET_RE.sub(r"\1[REDACTED]", cleaned)
+    for secret in secrets:
+        if secret:
+            cleaned = cleaned.replace(secret, "[REDACTED]")
+            encoded = quote(secret, safe="")
+            if encoded and encoded != secret:
+                cleaned = cleaned.replace(encoded, "[REDACTED]")
+    collapsed = " ".join(cleaned.split())
+    if len(collapsed) > max_len:
+        return f"{collapsed[:max_len]}..."
+    return collapsed
+
+
+def _extract_safe_path(exc: Exception, fallback_url: str) -> str:
+    """Extract URL path without scheme, host, or query parameters."""
+    request = getattr(exc, "request", None)
+    if request is not None and getattr(request, "url", None) is not None:
+        return str(request.url.path)
+    return httpx.URL(fallback_url).path
+
+
+def _opt_int(value: Any) -> Optional[int]:
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _handle_provider_exception(
+    provider_label: str,
+    model_name: str,
+    url: str,
+    timeout_seconds: float,
+    api_key: Optional[str],
+    exc: Exception,
+) -> "LLMProviderError":
+    """Build a sanitized LLMProviderError without exposing URL queries or headers."""
+    safe_path = _extract_safe_path(exc, url)
+    if isinstance(exc, httpx.HTTPStatusError):
+        detail = _sanitize_error_text(
+            exc.response.text,
+            secrets=(api_key,),
+            max_len=400,
+        )
+        return LLMProviderError(
+            f"{provider_label} HTTP {exc.response.status_code} "
+            f"(model={model_name}, path={safe_path}): {detail}",
+            model_name=model_name,
+        )
+    if isinstance(exc, httpx.TimeoutException):
+        return LLMProviderError(
+            f"{provider_label} request timed out after {timeout_seconds}s "
+            f"(model={model_name}, path={safe_path})",
+            model_name=model_name,
+        )
+    detail = _sanitize_error_text(str(exc), secrets=(api_key,), max_len=400)
+    return LLMProviderError(
+        f"{provider_label} request failed (model={model_name}, path={safe_path}): {detail}",
+        model_name=model_name,
+    )
+
+
 class LLMProviderError(Exception):
     """Raised when an LLM provider fails or times out."""
+
+    def __init__(self, message: str, model_name: Optional[str] = None) -> None:
+        super().__init__(message)
+        self.model_name = model_name
 
 
 class LLMResponse(BaseModel):
@@ -37,6 +140,10 @@ class LLMResponse(BaseModel):
     provider: str
     model_name: str
     latency_ms: int
+    prompt_tokens: Optional[int] = None
+    output_tokens: Optional[int] = None
+    thoughts_tokens: Optional[int] = None
+    total_tokens: Optional[int] = None
 
 
 class LLMProvider(ABC):
@@ -104,29 +211,65 @@ class MockLLMProvider(LLMProvider):
 
 
 class GeminiLLMProvider(LLMProvider):
-    """Google Gemini REST structured-output provider."""
+    """Google Gemini REST structured-output provider with backoff retries and fallback models."""
 
     def __init__(
         self,
         api_key: Optional[str],
         model_name: str = "gemini-2.5-flash",
-        timeout_seconds: float = 15.0,
+        fallback_models: Sequence[str] = (),
+        timeout_seconds: float = 90.0,
+        max_output_tokens: int = 1024,
+        thinking_budget: Optional[int] = None,
+        retry_delays: Sequence[float] = (3.0, 6.0),
+        sleep_fn: Callable[[float], None] = time.sleep,
+        transport: Optional[httpx.BaseTransport] = None,
     ) -> None:
         self.provider_name = "gemini"
-        self.model_name = model_name
+        self.model_name = _normalize_gemini_model_name(model_name)
+        self._model_chain: List[str] = [self.model_name]
+        for candidate in fallback_models:
+            norm = _normalize_gemini_model_name(candidate)
+            if norm and norm not in self._model_chain:
+                self._model_chain.append(norm)
         self._api_key = api_key
         self._timeout_seconds = timeout_seconds
+        self._max_output_tokens = max_output_tokens
+        self._thinking_budget = thinking_budget
+        self._retry_delays = tuple(retry_delays)
+        self._sleep_fn = sleep_fn
+        self._transport = transport
+
+    def _build_generation_config(self) -> Dict[str, Any]:
+        config: Dict[str, Any] = {
+            "temperature": 0.1,
+            "responseMimeType": "application/json",
+            "maxOutputTokens": self._max_output_tokens,
+        }
+        if self._thinking_budget is not None:
+            config["thinkingConfig"] = {"thinkingBudget": self._thinking_budget}
+        return config
+
+    @staticmethod
+    def _is_transient_error(exc: Exception) -> bool:
+        if isinstance(exc, httpx.ReadTimeout):
+            return True
+        if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (
+            429,
+            503,
+        ):
+            return True
+        return False
 
     def generate_signal(
         self, system_prompt: str, context_payload: Dict[str, Any]
     ) -> LLMResponse:
         if not self._api_key:
-            raise LLMProviderError("LLM_API_KEY is required for GeminiLLMProvider.")
+            raise LLMProviderError(
+                "LLM_API_KEY is required for GeminiLLMProvider.",
+                model_name=self.model_name,
+            )
 
-        url = (
-            f"https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{self.model_name}:generateContent"
-        )
         body = {
             "systemInstruction": {"parts": [{"text": system_prompt}]},
             "contents": [
@@ -135,32 +278,76 @@ class GeminiLLMProvider(LLMProvider):
                     "parts": [{"text": json.dumps(context_payload, default=str)}],
                 }
             ],
-            "generationConfig": {
-                "temperature": 0.1,
-                "responseMimeType": "application/json",
-            },
+            "generationConfig": self._build_generation_config(),
         }
         start = time.monotonic()
-        try:
-            with httpx.Client(timeout=self._timeout_seconds) as client:
-                resp = client.post(
-                    url,
-                    params={"key": self._api_key},
-                    json=body,
-                )
-                resp.raise_for_status()
-                data = resp.json()
-            raw_text = data["candidates"][0]["content"]["parts"][0]["text"]
-        except Exception as exc:
-            raise LLMProviderError(f"Gemini request failed: {exc}") from exc
+        last_error: Optional[LLMProviderError] = None
 
-        latency_ms = max(0, int((time.monotonic() - start) * 1000))
-        return LLMResponse(
-            raw_text=str(raw_text),
-            provider=self.provider_name,
-            model_name=self.model_name,
-            latency_ms=latency_ms,
-        )
+        for candidate_model in self._model_chain:
+            url = (
+                "https://generativelanguage.googleapis.com/v1beta/models/"
+                f"{candidate_model}:generateContent"
+            )
+            max_attempts = 1 + len(self._retry_delays)
+            for attempt in range(max_attempts):
+                try:
+                    with httpx.Client(
+                        timeout=self._timeout_seconds, transport=self._transport
+                    ) as client:
+                        resp = client.post(
+                            url,
+                            headers={"x-goog-api-key": self._api_key},
+                            json=body,
+                        )
+                        resp.raise_for_status()
+                        data = resp.json()
+
+                    parts = data["candidates"][0]["content"]["parts"]
+                    non_thought_texts = [
+                        str(part["text"])
+                        for part in parts
+                        if isinstance(part, dict)
+                        and not part.get("thought")
+                        and "text" in part
+                    ]
+                    raw_text = (
+                        non_thought_texts[-1]
+                        if non_thought_texts
+                        else str(parts[0]["text"])
+                    )
+                    usage = data.get("usageMetadata")
+                    usage_dict = usage if isinstance(usage, dict) else {}
+                    latency_ms = max(0, int((time.monotonic() - start) * 1000))
+                    return LLMResponse(
+                        raw_text=raw_text,
+                        provider=self.provider_name,
+                        model_name=candidate_model,
+                        latency_ms=latency_ms,
+                        prompt_tokens=_opt_int(usage_dict.get("promptTokenCount")),
+                        output_tokens=_opt_int(usage_dict.get("candidatesTokenCount")),
+                        thoughts_tokens=_opt_int(usage_dict.get("thoughtsTokenCount")),
+                        total_tokens=_opt_int(usage_dict.get("totalTokenCount")),
+                    )
+                except Exception as exc:
+                    provider_err = _handle_provider_exception(
+                        provider_label="Gemini",
+                        model_name=candidate_model,
+                        url=url,
+                        timeout_seconds=self._timeout_seconds,
+                        api_key=self._api_key,
+                        exc=exc,
+                    )
+                    last_error = provider_err
+                    if self._is_transient_error(exc):
+                        if attempt < len(self._retry_delays):
+                            self._sleep_fn(self._retry_delays[attempt])
+                            continue
+                        # Retries exhausted on this model; advance to next fallback model
+                        break
+                    raise provider_err from exc
+
+        assert last_error is not None
+        raise last_error
 
 
 class OpenAICompatibleLLMProvider(LLMProvider):
@@ -172,12 +359,14 @@ class OpenAICompatibleLLMProvider(LLMProvider):
         model_name: str = "gpt-4o-mini",
         base_url: str = "https://api.openai.com/v1",
         timeout_seconds: float = 15.0,
+        transport: Optional[httpx.BaseTransport] = None,
     ) -> None:
         self.provider_name = "openai_compatible"
         self.model_name = model_name
         self._api_key = api_key
         self._base_url = base_url.rstrip("/")
         self._timeout_seconds = timeout_seconds
+        self._transport = transport
 
     def generate_signal(
         self, system_prompt: str, context_payload: Dict[str, Any]
@@ -199,7 +388,9 @@ class OpenAICompatibleLLMProvider(LLMProvider):
         }
         start = time.monotonic()
         try:
-            with httpx.Client(timeout=self._timeout_seconds) as client:
+            with httpx.Client(
+                timeout=self._timeout_seconds, transport=self._transport
+            ) as client:
                 resp = client.post(
                     url,
                     headers={"Authorization": f"Bearer {self._api_key}"},
@@ -209,8 +400,13 @@ class OpenAICompatibleLLMProvider(LLMProvider):
                 data = resp.json()
             raw_text = data["choices"][0]["message"]["content"]
         except Exception as exc:
-            raise LLMProviderError(
-                f"OpenAI-compatible request failed: {exc}"
+            raise _handle_provider_exception(
+                provider_label="OpenAI-compatible",
+                model_name=self.model_name,
+                url=url,
+                timeout_seconds=self._timeout_seconds,
+                api_key=self._api_key,
+                exc=exc,
             ) from exc
 
         latency_ms = max(0, int((time.monotonic() - start) * 1000))
@@ -230,7 +426,10 @@ def build_llm_provider(settings: Settings) -> LLMProvider:
         return GeminiLLMProvider(
             api_key=settings.llm_api_key,
             model_name=settings.llm_model,
+            fallback_models=settings.llm_fallback_models,
             timeout_seconds=settings.llm_timeout_seconds,
+            max_output_tokens=settings.llm_max_output_tokens,
+            thinking_budget=settings.llm_thinking_budget,
         )
     return OpenAICompatibleLLMProvider(
         api_key=settings.llm_api_key,

@@ -21,7 +21,7 @@ abstract class TradingApiService {
   Future<PaginatedOrders> getOrders({int limit = 20, int offset = 0});
   Future<PaginatedAgentRuns> getAgentRuns({int limit = 20, int offset = 0});
   Future<MonitorCycleSummary> runMonitor();
-  Future<AnalysisCycleSummary> runAgentCycle({String? symbol});
+  Future<AgentCycleTriggerResult> runAgentCycle({String? symbol});
 }
 
 class HttpTradingApiService implements TradingApiService {
@@ -152,13 +152,13 @@ class HttpTradingApiService implements TradingApiService {
   }
 
   @override
-  Future<AnalysisCycleSummary> runAgentCycle({String? symbol}) async {
+  Future<AgentCycleTriggerResult> runAgentCycle({String? symbol}) async {
     final json = await _apiClient.postJson(
       '/api/v1/agent/run-cycle',
       body: <String, dynamic>{
         if (symbol != null && symbol.trim().isNotEmpty) 'symbol': symbol.trim(),
       },
     );
-    return AnalysisCycleSummary.fromJson(json);
+    return AgentCycleTriggerResult.fromJson(json);
   }
 }

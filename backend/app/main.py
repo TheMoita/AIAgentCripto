@@ -5,7 +5,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Any, AsyncIterator, Dict, List, Literal, Optional
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict
@@ -19,7 +19,7 @@ from app.auth import require_api_auth
 from app.config import Settings, load_settings
 from app.db.models import AgentRunRow, OrderRow, PortfolioSnapshotRow, SignalRow
 from app.db.session import create_db_engine, create_session_factory, ensure_bot_config
-from app.execution.base import BalanceSnapshot, ExecutionResult, OpenPositionView
+from app.execution.base import BalanceSnapshot, ExecutionResult, OpenPositionView, UtcDateTime
 from app.execution.paper_broker import PaperBroker
 from app.market_data import MarketDataProvider, TickerQuote
 from app.models import PortfolioState, RiskConfig, RiskDecision, TradeSignal
@@ -53,6 +53,7 @@ class ConfigResponse(BaseModel):
     exchange_id: str
     kill_switch: bool
     kill_switch_reason: Optional[str] = None
+    cycle_running: bool = False
     risk_config: RiskConfig
 
 
@@ -77,7 +78,7 @@ class SnapshotView(BaseModel):
     daily_start_equity_quote: Decimal
     daily_pnl_quote: Decimal
     daily_drawdown_pct: Decimal
-    snapshot_at: datetime
+    snapshot_at: UtcDateTime
 
 
 class PortfolioResponse(BaseModel):
@@ -109,10 +110,10 @@ class SignalView(BaseModel):
     reasoning: str
     rejection_reason: Optional[str] = None
     risk_rejection_reasons: List[str]
-    expires_at: Optional[datetime] = None
-    evaluated_at: Optional[datetime] = None
-    decided_at: Optional[datetime] = None
-    created_at: datetime
+    expires_at: Optional[UtcDateTime] = None
+    evaluated_at: Optional[UtcDateTime] = None
+    decided_at: Optional[UtcDateTime] = None
+    created_at: UtcDateTime
 
 
 class PaginatedSignalsResponse(BaseModel):
@@ -146,8 +147,8 @@ class OrderView(BaseModel):
     notional_quote: Decimal
     fee: Decimal
     fee_currency: Optional[str] = None
-    filled_at: Optional[datetime] = None
-    created_at: datetime
+    filled_at: Optional[UtcDateTime] = None
+    created_at: UtcDateTime
 
 
 class PaginatedOrdersResponse(BaseModel):
@@ -196,6 +197,12 @@ class AgentRunCycleRequest(BaseModel):
     timeframe: Optional[str] = None
 
 
+class AgentCycleTriggerResponse(BaseModel):
+    """Immediate 202 Accepted response for async background analysis cycle."""
+
+    status: Literal["started", "already_running"]
+
+
 class AgentRunView(BaseModel):
     """API representation of one audited agent_runs record."""
 
@@ -206,11 +213,15 @@ class AgentRunView(BaseModel):
     model_name: str
     status: str
     latency_ms: int
+    prompt_tokens: Optional[int] = None
+    output_tokens: Optional[int] = None
+    thoughts_tokens: Optional[int] = None
+    total_tokens: Optional[int] = None
     input_context_json: Dict[str, Any]
     raw_output_text: Optional[str] = None
     error_message: Optional[str] = None
     signal_id: Optional[str] = None
-    created_at: datetime
+    created_at: UtcDateTime
 
 
 class PaginatedAgentRunsResponse(BaseModel):
@@ -322,6 +333,10 @@ def _to_agent_run_view(row: AgentRunRow) -> AgentRunView:
         model_name=row.model_name,
         status=row.status,
         latency_ms=row.latency_ms,
+        prompt_tokens=row.prompt_tokens,
+        output_tokens=row.output_tokens,
+        thoughts_tokens=row.thoughts_tokens,
+        total_tokens=row.total_tokens,
         input_context_json=dict(row.input_context_json or {}),
         raw_output_text=row.raw_output_text,
         error_message=row.error_message,
@@ -428,6 +443,7 @@ def create_app(
             "execution_mode": live_execution_mode,
             "kill_switch": live_kill_switch,
             "scheduler_enabled": app_settings.scheduler_enabled,
+            "cycle_running": scheduler.is_analysis_running,
             "llm_provider": resolved_llm.provider_name,
             "database_dialect": engine.dialect.name,
         }
@@ -447,6 +463,7 @@ def create_app(
                 exchange_id=bot_config.exchange_id,
                 kill_switch=bool(bot_config.kill_switch),
                 kill_switch_reason=bot_config.kill_switch_reason,
+                cycle_running=scheduler.is_analysis_running,
                 risk_config=bot_config_to_risk_config(bot_config),
             )
 
@@ -475,6 +492,7 @@ def create_app(
                 exchange_id=bot_config.exchange_id,
                 kill_switch=bool(bot_config.kill_switch),
                 kill_switch_reason=bot_config.kill_switch_reason,
+                cycle_running=scheduler.is_analysis_running,
                 risk_config=bot_config_to_risk_config(bot_config),
             )
 
@@ -702,22 +720,36 @@ def create_app(
 
     @fastapi_app.post(
         "/api/v1/agent/run-cycle",
-        response_model=AnalysisCycleResult,
+        status_code=status.HTTP_202_ACCEPTED,
+        response_model=AgentCycleTriggerResponse,
         dependencies=[Depends(require_api_auth)],
     )
     def run_agent_cycle_endpoint(
+        background_tasks: BackgroundTasks,
         payload: Optional[AgentRunCycleRequest] = None,
-    ) -> AnalysisCycleResult:
+    ) -> AgentCycleTriggerResponse:
         req_symbol = payload.symbol if payload is not None else None
         req_timeframe = payload.timeframe if payload is not None else None
         try:
-            return scheduler.run_analysis_cycle(
-                symbol=req_symbol, timeframe=req_timeframe
-            )
+            validated_symbol = scheduler.validate_analysis_symbol(req_symbol)
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
             ) from exc
+
+        if not scheduler.reserve_analysis_cycle():
+            return AgentCycleTriggerResponse(status="already_running")
+
+        try:
+            background_tasks.add_task(
+                scheduler.run_reserved_analysis_cycle,
+                symbol=validated_symbol,
+                timeframe=req_timeframe,
+            )
+        except Exception:
+            scheduler.release_analysis_cycle()
+            raise
+        return AgentCycleTriggerResponse(status="started")
 
     @fastapi_app.get(
         "/api/v1/agent/runs",

@@ -35,6 +35,7 @@ void main() {
         apiService: FakeTradingApiService(),
         updateService: FakeAppUpdateService(),
       );
+      addTearDown(controller.dispose);
       await controller.initialize();
 
       await tester.pumpWidget(AIAgentCriptoApp(controller: controller));
@@ -61,6 +62,7 @@ void main() {
       await tester.tap(find.text('Agente'));
       await tester.pumpAndSettle();
       expect(find.text('VALIDATION_ERROR'), findsOneWidget);
+      expect(find.text('1.4k tok'), findsOneWidget);
 
       // Tab 4: Definições
       await tester.tap(find.text('Definições'));

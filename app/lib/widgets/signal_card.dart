@@ -181,7 +181,8 @@ class HistorySignalCard extends StatelessWidget {
                   label: isHold ? 'HOLD · Informativo' : signal.action,
                   color: actionColor,
                 ),
-                StatusBadge(label: signal.status, color: statusColor),
+                if (!isHold)
+                  StatusBadge(label: signal.status, color: statusColor),
                 if (signal.timeframe != null)
                   StatusBadge(
                     label: signal.timeframe!,

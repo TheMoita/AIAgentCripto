@@ -67,6 +67,7 @@ class BotConfig {
     required this.exchangeId,
     required this.killSwitch,
     this.killSwitchReason,
+    this.cycleRunning = false,
     required this.riskConfig,
   });
 
@@ -75,6 +76,7 @@ class BotConfig {
   final String exchangeId;
   final bool killSwitch;
   final String? killSwitchReason;
+  final bool cycleRunning;
   final RiskConfigData riskConfig;
 
   factory BotConfig.fromJson(Map<String, dynamic> json) {
@@ -84,6 +86,7 @@ class BotConfig {
       exchangeId: (json['exchange_id'] ?? 'binance').toString(),
       killSwitch: json['kill_switch'] == true,
       killSwitchReason: json['kill_switch_reason']?.toString(),
+      cycleRunning: json['cycle_running'] == true,
       riskConfig: RiskConfigData.fromJson(
         (json['risk_config'] as Map<String, dynamic>?) ?? const {},
       ),

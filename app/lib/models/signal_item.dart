@@ -1,9 +1,4 @@
-DateTime? _parseSignalDate(dynamic value) {
-  if (value == null) {
-    return null;
-  }
-  return DateTime.tryParse(value.toString());
-}
+import '../core/formatters.dart';
 
 String? _optStr(dynamic value) => value?.toString();
 
@@ -86,10 +81,10 @@ class SignalItem {
       reasoning: (json['reasoning'] ?? '').toString(),
       rejectionReason: _optStr(json['rejection_reason']),
       riskRejectionReasons: rawReasons.map((e) => e.toString()).toList(),
-      expiresAt: _parseSignalDate(json['expires_at']),
-      evaluatedAt: _parseSignalDate(json['evaluated_at']),
-      decidedAt: _parseSignalDate(json['decided_at']),
-      createdAt: _parseSignalDate(json['created_at']),
+      expiresAt: parseUtcDateTime(json['expires_at']),
+      evaluatedAt: parseUtcDateTime(json['evaluated_at']),
+      decidedAt: parseUtcDateTime(json['decided_at']),
+      createdAt: parseUtcDateTime(json['created_at']),
     );
   }
 }

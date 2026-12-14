@@ -26,6 +26,7 @@ class FakeTradingApiService implements TradingApiService {
   Object? approveError;
   Object? rejectError;
   Object? killSwitchError;
+  String nextCycleTriggerStatus = 'started';
 
   final List<String> calls = [];
   bool? lastKillSwitchValue;
@@ -180,6 +181,10 @@ class FakeTradingApiService implements TradingApiService {
           modelName: 'mock-deterministic-v1',
           status: 'SUCCESS',
           latencyMs: 14,
+          promptTokens: 820,
+          outputTokens: 210,
+          thoughtsTokens: 390,
+          totalTokens: 1420,
           signalId: 'sig-pending-1',
           createdAt: DateTime.utc(2026, 12, 8, 16, 0),
         ),
@@ -381,14 +386,34 @@ class FakeTradingApiService implements TradingApiService {
     );
   }
 
-  @override
-  Future<AnalysisCycleSummary> runAgentCycle({String? symbol}) async {
-    calls.add('runAgentCycle');
-    return const AnalysisCycleSummary(
-      skippedLocked: false,
-      killSwitchActive: false,
-      timeframe: '4h',
-      items: [],
+  void setCycleRunning(bool running) {
+    health = HealthStatus(
+      status: health.status,
+      tradingMode: health.tradingMode,
+      marketType: health.marketType,
+      exchangeId: health.exchangeId,
+      executionMode: health.executionMode,
+      killSwitch: health.killSwitch,
+      schedulerEnabled: health.schedulerEnabled,
+      cycleRunning: running,
+      llmProvider: health.llmProvider,
+      databaseDialect: health.databaseDialect,
     );
+    botConfig = BotConfig(
+      tradingMode: botConfig.tradingMode,
+      marketType: botConfig.marketType,
+      exchangeId: botConfig.exchangeId,
+      killSwitch: botConfig.killSwitch,
+      killSwitchReason: botConfig.killSwitchReason,
+      cycleRunning: running,
+      riskConfig: botConfig.riskConfig,
+    );
+  }
+
+  @override
+  Future<AgentCycleTriggerResult> runAgentCycle({String? symbol}) async {
+    calls.add('runAgentCycle');
+    setCycleRunning(true);
+    return AgentCycleTriggerResult(status: nextCycleTriggerStatus);
   }
 }

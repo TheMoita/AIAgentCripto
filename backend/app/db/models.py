@@ -615,6 +615,10 @@ class AgentRunRow(Base):
     )
     raw_output_text: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    prompt_tokens: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    output_tokens: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    thoughts_tokens: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    total_tokens: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     signal_id: Mapped[Optional[str]] = mapped_column(
         String(36), ForeignKey("signals.id", ondelete="SET NULL"), nullable=True
     )

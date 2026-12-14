@@ -13,6 +13,7 @@ import 'fakes/fake_trading_api_service.dart';
 Future<({AppController controller, FakeTradingApiService api})> _buildTestApp(
   WidgetTester tester, {
   FakeTradingApiService? fakeApi,
+  Duration cyclePollInterval = const Duration(seconds: 3),
 }) async {
   final store = InMemoryStringStore();
   final storage = ConfigStorage(secureStore: store, localStore: store);
@@ -25,7 +26,9 @@ Future<({AppController controller, FakeTradingApiService api})> _buildTestApp(
     storage: storage,
     apiService: api,
     updateService: FakeAppUpdateService(),
+    cyclePollInterval: cyclePollInterval,
   );
+  addTearDown(controller.dispose);
   await controller.initialize();
   await tester.pumpWidget(AIAgentCriptoApp(controller: controller));
   await tester.pumpAndSettle();
@@ -86,17 +89,28 @@ void main() {
     final signalsScrollable = find.descendant(
       of: find.byType(SignalsScreen),
       matching: find.byType(Scrollable),
-    );
+    ).first;
 
     expect(find.text('Pendentes de Aprovação (1)'), findsOneWidget);
 
-    // Scroll down to verify HOLD informativo card in history
+    // Scroll down to verify HOLD informativo card in history without APPROVED badge
     await tester.scrollUntilVisible(
       find.text('HOLD · Informativo'),
       200,
       scrollable: signalsScrollable,
     );
     expect(find.text('HOLD · Informativo'), findsOneWidget);
+    expect(find.text('APPROVED'), findsNothing);
+
+    // Verify all 4 filter chips fit on a single horizontal row inside SingleChildScrollView
+    expect(find.byKey(const Key('signal_filters_scroll')), findsOneWidget);
+    final todosCenterY = tester.getCenter(find.text('Todos')).dy;
+    final pendentesCenterY = tester.getCenter(find.text('Pendentes')).dy;
+    final executadosCenterY = tester.getCenter(find.text('Executados')).dy;
+    final bloqueadosCenterY = tester.getCenter(find.text('Bloqueados')).dy;
+    expect(pendentesCenterY, closeTo(todosCenterY, 1.0));
+    expect(executadosCenterY, closeTo(todosCenterY, 1.0));
+    expect(bloqueadosCenterY, closeTo(todosCenterY, 1.0));
 
     // Scroll back up to the top of SignalsScreen
     await tester.scrollUntilVisible(
@@ -158,4 +172,56 @@ void main() {
     expect(fakeApi.lastRejectedSignalId, 'sig-pending-1');
     expect(find.text('Pendentes de Aprovação (0)'), findsOneWidget);
   });
+
+  testWidgets(
+    'Dashboard 202 cycle trigger shows indicator and auto-refreshes when complete',
+    (WidgetTester tester) async {
+      final fakeApi = FakeTradingApiService();
+      final setup = await _buildTestApp(
+        tester,
+        fakeApi: fakeApi,
+        cyclePollInterval: const Duration(milliseconds: 500),
+      );
+      final dashboardScrollable = find.descendant(
+        of: find.byType(DashboardScreen),
+        matching: find.byType(Scrollable),
+      );
+
+      await tester.drag(dashboardScrollable, const Offset(0, -300));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(
+        find.byKey(const Key('run_agent_cycle_button')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('run_agent_cycle_button')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      expect(find.text('Ciclo AI iniciado em segundo plano.'), findsOneWidget);
+      expect(find.byKey(const Key('cycle_running_indicator')), findsOneWidget);
+
+      // Polling while cycleRunning=true keeps indicator active
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(setup.controller.isCycleRunning, isTrue);
+
+      // Calling controller.runAgentCycle again while already_running returns brief feedback
+      fakeApi.nextCycleTriggerStatus = 'already_running';
+      final dupFeedback = await setup.controller.runAgentCycle();
+      expect(dupFeedback.success, isTrue);
+      expect(dupFeedback.message, 'Ciclo já em curso.');
+
+      // Backend finishes cycle -> next poll turns indicator off and refreshes data
+      final callsBefore = fakeApi.calls.length;
+      fakeApi.setCycleRunning(false);
+      await tester.pump(const Duration(milliseconds: 600));
+      await tester.pumpAndSettle();
+
+      expect(setup.controller.isCycleRunning, isFalse);
+      expect(find.byKey(const Key('cycle_running_indicator')), findsNothing);
+      expect(
+        fakeApi.calls.sublist(callsBefore),
+        containsAll(['getHealth', 'getPortfolio', 'getAgentRuns']),
+      );
+    },
+  );
 }

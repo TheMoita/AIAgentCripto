@@ -1,9 +1,4 @@
-DateTime? _parseAgentDate(dynamic value) {
-  if (value == null) {
-    return null;
-  }
-  return DateTime.tryParse(value.toString());
-}
+import '../core/formatters.dart';
 
 class AgentRunItem {
   const AgentRunItem({
@@ -14,6 +9,10 @@ class AgentRunItem {
     required this.modelName,
     required this.status,
     required this.latencyMs,
+    this.promptTokens,
+    this.outputTokens,
+    this.thoughtsTokens,
+    this.totalTokens,
     this.rawOutputText,
     this.errorMessage,
     this.signalId,
@@ -27,6 +26,10 @@ class AgentRunItem {
   final String modelName;
   final String status;
   final int latencyMs;
+  final int? promptTokens;
+  final int? outputTokens;
+  final int? thoughtsTokens;
+  final int? totalTokens;
   final String? rawOutputText;
   final String? errorMessage;
   final String? signalId;
@@ -41,10 +44,29 @@ class AgentRunItem {
       modelName: (json['model_name'] ?? '').toString(),
       status: (json['status'] ?? '').toString(),
       latencyMs: (json['latency_ms'] as num?)?.toInt() ?? 0,
+      promptTokens: (json['prompt_tokens'] as num?)?.toInt(),
+      outputTokens: (json['output_tokens'] as num?)?.toInt(),
+      thoughtsTokens: (json['thoughts_tokens'] as num?)?.toInt(),
+      totalTokens: (json['total_tokens'] as num?)?.toInt(),
       rawOutputText: json['raw_output_text']?.toString(),
       errorMessage: json['error_message']?.toString(),
       signalId: json['signal_id']?.toString(),
-      createdAt: _parseAgentDate(json['created_at']),
+      createdAt: parseUtcDateTime(json['created_at']),
+    );
+  }
+}
+
+class AgentCycleTriggerResult {
+  const AgentCycleTriggerResult({required this.status});
+
+  final String status;
+
+  bool get isStarted => status == 'started';
+  bool get isAlreadyRunning => status == 'already_running';
+
+  factory AgentCycleTriggerResult.fromJson(Map<String, dynamic> json) {
+    return AgentCycleTriggerResult(
+      status: (json['status'] ?? 'started').toString(),
     );
   }
 }

@@ -1,9 +1,4 @@
-DateTime? _parseOrderDate(dynamic value) {
-  if (value == null) {
-    return null;
-  }
-  return DateTime.tryParse(value.toString());
-}
+import '../core/formatters.dart';
 
 class OrderItem {
   const OrderItem({
@@ -73,8 +68,8 @@ class OrderItem {
       notionalQuote: (json['notional_quote'] ?? '0').toString(),
       fee: (json['fee'] ?? '0').toString(),
       feeCurrency: json['fee_currency']?.toString(),
-      filledAt: _parseOrderDate(json['filled_at']),
-      createdAt: _parseOrderDate(json['created_at']),
+      filledAt: parseUtcDateTime(json['filled_at']),
+      createdAt: parseUtcDateTime(json['created_at']),
     );
   }
 }

@@ -1,9 +1,4 @@
-DateTime? _parseDate(dynamic value) {
-  if (value == null) {
-    return null;
-  }
-  return DateTime.tryParse(value.toString());
-}
+import '../core/formatters.dart';
 
 String? _optDecimal(dynamic value) => value?.toString();
 
@@ -91,7 +86,7 @@ class OpenPositionItem {
       unrealizedPnlQuote: (json['unrealized_pnl_quote'] ?? '0').toString(),
       stopLossPrice: _optDecimal(json['stop_loss_price']),
       takeProfitPrice: _optDecimal(json['take_profit_price']),
-      openedAt: _parseDate(json['opened_at']),
+      openedAt: parseUtcDateTime(json['opened_at']),
     );
   }
 }
@@ -135,7 +130,7 @@ class SnapshotItem {
           (json['daily_start_equity_quote'] ?? '0').toString(),
       dailyPnlQuote: (json['daily_pnl_quote'] ?? '0').toString(),
       dailyDrawdownPct: (json['daily_drawdown_pct'] ?? '0').toString(),
-      snapshotAt: _parseDate(json['snapshot_at']),
+      snapshotAt: parseUtcDateTime(json['snapshot_at']),
     );
   }
 }

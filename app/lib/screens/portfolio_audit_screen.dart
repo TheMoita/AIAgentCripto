@@ -369,6 +369,11 @@ class _AgentRunsList extends StatelessWidget {
                           label: '${run.latencyMs} ms',
                           color: theme.colorScheme.secondary,
                         ),
+                        if (run.totalTokens != null)
+                          StatusBadge(
+                            label: formatTokenCount(run.totalTokens),
+                            color: theme.colorScheme.primary,
+                          ),
                       ],
                     ),
                     const SizedBox(height: 6),

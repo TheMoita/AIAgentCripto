@@ -76,6 +76,15 @@ def test_alembic_upgrade_downgrade_and_phase2_seeds(
         }.issubset(table_names)
         signal_cols = {col["name"] for col in inspect(engine).get_columns("signals")}
         assert "reference_price" in signal_cols
+        agent_run_cols = {
+            col["name"] for col in inspect(engine).get_columns("agent_runs")
+        }
+        assert {
+            "prompt_tokens",
+            "output_tokens",
+            "thoughts_tokens",
+            "total_tokens",
+        }.issubset(agent_run_cols)
 
         SessionFactory = create_session_factory(engine)
         with SessionFactory() as session:
@@ -107,6 +116,17 @@ def test_alembic_upgrade_downgrade_and_phase2_seeds(
             )
     finally:
         engine.dispose()
+
+    command.downgrade(cfg, "0003_phase3_agent_audit")
+    engine_phase3 = create_db_engine(db_url)
+    try:
+        agent_cols_p3 = {
+            col["name"] for col in inspect(engine_phase3).get_columns("agent_runs")
+        }
+        assert "prompt_tokens" not in agent_cols_p3
+        assert "total_tokens" not in agent_cols_p3
+    finally:
+        engine_phase3.dispose()
 
     command.downgrade(cfg, "0002_phase2_spec_alignment")
     engine_phase2 = create_db_engine(db_url)

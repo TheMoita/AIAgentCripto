@@ -7,6 +7,7 @@ class HealthStatus {
     required this.executionMode,
     required this.killSwitch,
     required this.schedulerEnabled,
+    this.cycleRunning = false,
     required this.llmProvider,
     required this.databaseDialect,
   });
@@ -18,6 +19,7 @@ class HealthStatus {
   final String executionMode;
   final bool killSwitch;
   final bool schedulerEnabled;
+  final bool cycleRunning;
   final String llmProvider;
   final String databaseDialect;
 
@@ -32,6 +34,7 @@ class HealthStatus {
       executionMode: (json['execution_mode'] ?? 'COPILOT').toString(),
       killSwitch: json['kill_switch'] == true,
       schedulerEnabled: json['scheduler_enabled'] == true,
+      cycleRunning: json['cycle_running'] == true,
       llmProvider: (json['llm_provider'] ?? 'mock').toString(),
       databaseDialect: (json['database_dialect'] ?? 'sqlite').toString(),
     );

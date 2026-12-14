@@ -206,17 +206,28 @@ class SignalsScreen extends StatelessWidget {
                 ),
               ),
               const SizedBox(height: 8),
-              Wrap(
-                spacing: 6,
-                runSpacing: 6,
-                children: SignalHistoryFilter.values.map((filter) {
-                  final selected = controller.signalFilter == filter;
-                  return ChoiceChip(
-                    label: Text(filter.label, softWrap: false),
-                    selected: selected,
-                    onSelected: (_) => controller.setSignalFilter(filter),
-                  );
-                }).toList(),
+              SingleChildScrollView(
+                key: const Key('signal_filters_scroll'),
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  children: [
+                    for (var i = 0; i < SignalHistoryFilter.values.length; i++) ...[
+                      if (i > 0) const SizedBox(width: 6),
+                      ChoiceChip(
+                        label: Text(
+                          SignalHistoryFilter.values[i].label,
+                          softWrap: false,
+                        ),
+                        selected:
+                            controller.signalFilter ==
+                            SignalHistoryFilter.values[i],
+                        onSelected: (_) => controller.setSignalFilter(
+                          SignalHistoryFilter.values[i],
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
               ),
               const SizedBox(height: 10),
               if (history.isEmpty)

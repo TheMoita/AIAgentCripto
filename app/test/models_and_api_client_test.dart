@@ -21,6 +21,25 @@ void main() {
       expect(formatPercent('0.03'), '3.00%');
       expect(formatPercent('0.0005'), '0.05%');
       expect(formatPercent('0.78', decimals: 0), '78%');
+      expect(formatTokenCount(null), '--');
+      expect(formatTokenCount(450), '450 tok');
+      expect(formatTokenCount(1420), '1.4k tok');
+      expect(formatTokenCount(10000), '10k tok');
+    });
+
+    test('parses UTC timestamps reliably and formats in local timezone', () {
+      final parsedZ = parseUtcDateTime('2026-12-08T16:05:00Z');
+      final parsedNaive = parseUtcDateTime('2026-12-08 16:05:00');
+      expect(parsedZ, isNotNull);
+      expect(parsedZ!.isUtc, isTrue);
+      expect(parsedNaive, parsedZ);
+
+      final expectedLocal = parsedZ.toLocal();
+      final dd = expectedLocal.day.toString().padLeft(2, '0');
+      final mm = expectedLocal.month.toString().padLeft(2, '0');
+      final hh = expectedLocal.hour.toString().padLeft(2, '0');
+      final min = expectedLocal.minute.toString().padLeft(2, '0');
+      expect(formatShortDateTime(parsedZ), '$dd/$mm $hh:$min');
     });
   });
 
@@ -34,17 +53,20 @@ void main() {
         'execution_mode': 'COPILOT',
         'kill_switch': false,
         'scheduler_enabled': false,
+        'cycle_running': true,
         'llm_provider': 'mock',
         'database_dialect': 'sqlite',
       });
       expect(health.isHealthy, isTrue);
       expect(health.tradingMode, 'PAPER');
+      expect(health.cycleRunning, isTrue);
 
       final config = BotConfig.fromJson({
         'trading_mode': 'PAPER',
         'market_type': 'SPOT',
         'exchange_id': 'binance',
         'kill_switch': false,
+        'cycle_running': true,
         'risk_config': {
           'pair_whitelist': ['BTC/USDT', 'ETH/USDT'],
           'max_position_size_pct': '0.10000000',
@@ -61,6 +83,7 @@ void main() {
           'kill_switch': false,
         },
       });
+      expect(config.cycleRunning, isTrue);
       expect(config.riskConfig.pairWhitelist, ['BTC/USDT', 'ETH/USDT']);
       expect(config.riskConfig.maxPositionSizePct, '0.10000000');
 
@@ -152,7 +175,12 @@ void main() {
             'model_name': 'mock-v1',
             'status': 'VALIDATION_ERROR',
             'latency_ms': 11,
+            'prompt_tokens': 800,
+            'output_tokens': 220,
+            'thoughts_tokens': 400,
+            'total_tokens': 1420,
             'error_message': 'Invalid JSON',
+            'created_at': '2026-12-14T10:30:00Z',
           }
         ],
         'total': 1,
@@ -160,6 +188,23 @@ void main() {
         'offset': 0,
       });
       expect(runsPage.items.first.status, 'VALIDATION_ERROR');
+      expect(runsPage.items.first.promptTokens, 800);
+      expect(runsPage.items.first.outputTokens, 220);
+      expect(runsPage.items.first.thoughtsTokens, 400);
+      expect(runsPage.items.first.totalTokens, 1420);
+      expect(runsPage.items.first.createdAt?.isUtc, isTrue);
+
+      final startedTrigger = AgentCycleTriggerResult.fromJson({
+        'status': 'started',
+      });
+      expect(startedTrigger.isStarted, isTrue);
+      expect(startedTrigger.isAlreadyRunning, isFalse);
+
+      final runningTrigger = AgentCycleTriggerResult.fromJson({
+        'status': 'already_running',
+      });
+      expect(runningTrigger.isStarted, isFalse);
+      expect(runningTrigger.isAlreadyRunning, isTrue);
     });
   });
 
@@ -183,6 +228,28 @@ void main() {
         capturedHeaders['/api/v1/config']!['Authorization'],
         'Bearer secret-token',
       );
+    });
+
+    test('accepts HTTP 202 started and already_running from run-cycle', () async {
+      var callCount = 0;
+      final client = ApiClient(
+        bearerToken: 'secret-token',
+        httpClient: MockClient((request) async {
+          callCount++;
+          return http.Response(
+            jsonEncode({
+              'status': callCount == 1 ? 'started' : 'already_running',
+            }),
+            202,
+          );
+        }),
+      );
+
+      final first = await client.postJson('/api/v1/agent/run-cycle', body: const {});
+      expect(AgentCycleTriggerResult.fromJson(first).isStarted, isTrue);
+
+      final second = await client.postJson('/api/v1/agent/run-cycle', body: const {});
+      expect(AgentCycleTriggerResult.fromJson(second).isAlreadyRunning, isTrue);
     });
 
     test('maps 401, 409, 503 and network errors to typed exceptions', () async {
