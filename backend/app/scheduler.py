@@ -18,6 +18,7 @@ from app.execution.paper_broker import PaperBroker
 from app.market.scanner import DynamicMarketScanner
 from app.market_data import MarketDataProvider, TickerQuote, compute_indicators
 from app.models import _normalize_symbol
+from app.services.telegram_notifier import TelegramNotifier, notify_execution_result
 from app.services.trading_service import expire_stale_signals
 
 logger = logging.getLogger(__name__)
@@ -59,6 +60,7 @@ class TradingScheduler:
         market_data: MarketDataProvider,
         agent_runner: TradingAgentRunner,
         scanner: Optional[DynamicMarketScanner] = None,
+        notifier: Optional[TelegramNotifier] = None,
     ) -> None:
         self._settings = settings
         self._session_factory = session_factory
@@ -66,6 +68,7 @@ class TradingScheduler:
         self._market_data = market_data
         self._agent_runner = agent_runner
         self._scanner = scanner or DynamicMarketScanner(market_data)
+        self._notifier = notifier
 
         self._monitor_lock = threading.Lock()
         self._analysis_lock = threading.Lock()
@@ -156,8 +159,12 @@ class TradingScheduler:
         while not self._stop_event.wait(timeout=interval_seconds):
             try:
                 fn()  # type: ignore[operator]
-            except Exception:
+            except Exception as exc:
                 logger.exception("Unhandled error in scheduled job '%s'.", job_name)
+                if job_name != "monitor_job" and self._notifier is not None:
+                    self._notifier.notify_error(
+                        f"Scheduler ({job_name})", str(exc)
+                    )
 
     def run_monitor_cycle(
         self,
@@ -210,6 +217,23 @@ class TradingScheduler:
                 )
                 expired_count = expire_stale_signals(session, now=eval_now)
                 session.commit()
+
+                if self._notifier is not None:
+                    for closed_order in report.closed_orders:
+                        notify_execution_result(
+                            self._notifier,
+                            closed_order,
+                            self._settings.trading_mode,
+                        )
+                    if report.kill_switch_triggered:
+                        self._notifier.notify_error(
+                            "Kill Switch Automático",
+                            (
+                                f"Drawdown diário atingido ({report.balance.daily_drawdown_pct:.4f}). "
+                                "Novas compras bloqueadas."
+                            ),
+                        )
+
                 return MonitorCycleResult(
                     skipped_locked=False,
                     expired_signals_count=expired_count,
@@ -238,6 +262,10 @@ class TradingScheduler:
                 timeframe=target_timeframe,
                 now=now,
             )
+        except Exception as exc:
+            if self._notifier is not None:
+                self._notifier.notify_error("Erro Crítico no Ciclo AI", str(exc))
+            raise
         finally:
             self._agent_runner.reset_cycle_state()
             self._analysis_lock.release()
@@ -256,6 +284,10 @@ class TradingScheduler:
                 timeframe=target_timeframe,
                 now=now,
             )
+        except Exception as exc:
+            if self._notifier is not None:
+                self._notifier.notify_error("Erro Crítico no Ciclo AI", str(exc))
+            raise
         finally:
             self._agent_runner.reset_cycle_state()
             self._analysis_lock.release()
@@ -377,6 +409,16 @@ class TradingScheduler:
                     )
                     session.commit()
                     outcomes.append(outcome)
+                    if (
+                        self._notifier is not None
+                        and outcome.execution_result is not None
+                    ):
+                        notify_execution_result(
+                            self._notifier,
+                            outcome.execution_result,
+                            self._settings.trading_mode,
+                            reason=outcome.signal_reasoning or "",
+                        )
                 except Exception as exc:
                     session.rollback()
                     run_row = AgentRunRow(
@@ -408,6 +450,18 @@ class TradingScheduler:
                             latency_ms=0,
                             error_message=run_row.error_message,
                         )
+                    )
+
+            if self._notifier is not None:
+                attempted = [item for item in outcomes if item.status != "SKIPPED"]
+                if attempted and all(
+                    item.status in ("PROVIDER_ERROR", "VALIDATION_ERROR")
+                    for item in attempted
+                ):
+                    last_error = attempted[-1].error_message or "Sem detalhes."
+                    self._notifier.notify_error(
+                        "Ciclo de Análise AI",
+                        f"Todos os {len(attempted)} pares falharam ({target_timeframe}). Último erro: {last_error}",
                     )
 
             return AnalysisCycleResult(

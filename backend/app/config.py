@@ -107,6 +107,10 @@ class Settings(BaseModel):
     )
     api_auth_token: Optional[str] = Field(default=None)
 
+    telegram_enabled: bool = False
+    telegram_bot_token: str = ""
+    telegram_chat_id: str = ""
+
     @field_validator("trading_mode", mode="before")
     @classmethod
     def enforce_paper_or_testnet(cls, value: str) -> str:
@@ -168,6 +172,13 @@ class Settings(BaseModel):
             return None
         stripped = str(value).strip()
         return stripped if stripped else None
+
+    @field_validator("telegram_bot_token", "telegram_chat_id", mode="before")
+    @classmethod
+    def normalize_telegram_strings(cls, value: Optional[str]) -> str:
+        if value is None:
+            return ""
+        return str(value).strip()
 
     @field_validator("database_url")
     @classmethod
@@ -272,4 +283,7 @@ def load_settings(
             "DATABASE_URL", "sqlite:///./data/ai_agent_cripto.db"
         ),
         api_auth_token=source.get("API_AUTH_TOKEN"),
+        telegram_enabled=_parse_bool(source.get("TELEGRAM_ENABLED"), default=False),
+        telegram_bot_token=source.get("TELEGRAM_BOT_TOKEN") or "",
+        telegram_chat_id=source.get("TELEGRAM_CHAT_ID") or "",
     )

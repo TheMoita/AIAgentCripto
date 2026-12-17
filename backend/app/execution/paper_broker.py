@@ -311,7 +311,10 @@ class PaperBroker(ExecutionBroker):
             notional_quote=order.notional_quote,
             fee=order.fee,
             fee_currency=account.quote_currency,
+            stop_loss_price=order.stop_loss_price,
+            take_profit_price=order.take_profit_price,
             realized_pnl_quote=None,
+            realized_pnl_pct=None,
             filled_at=exec_now,
         )
 
@@ -406,6 +409,7 @@ class PaperBroker(ExecutionBroker):
             else "SIGNAL"
         )
         total_realized_pnl = Decimal("0")
+        total_cost_basis = Decimal("0")
         remaining_to_sell = sell_quantity
 
         for pos in open_positions:
@@ -426,6 +430,7 @@ class PaperBroker(ExecutionBroker):
                 pos.closed_at = exec_now
 
                 total_realized_pnl += slice_pnl
+                total_cost_basis += slice_cost
                 remaining_to_sell = _q8(remaining_to_sell - slice_qty)
             else:
                 slice_qty = remaining_to_sell
@@ -456,6 +461,7 @@ class PaperBroker(ExecutionBroker):
                 )
                 db.add(closed_slice)
                 total_realized_pnl += slice_pnl
+                total_cost_basis += slice_cost
                 remaining_to_sell = Decimal("0")
 
         account.available_quote_balance = _q8(
@@ -465,6 +471,12 @@ class PaperBroker(ExecutionBroker):
             account.realized_pnl_quote + total_realized_pnl
         )
         db.flush()
+
+        realized_pnl_pct = (
+            _q8((total_realized_pnl / total_cost_basis) * Decimal("100"))
+            if total_cost_basis > Decimal("0")
+            else None
+        )
 
         return ExecutionResult(
             order_id=order.id,
@@ -480,6 +492,7 @@ class PaperBroker(ExecutionBroker):
             fee=order.fee,
             fee_currency=account.quote_currency,
             realized_pnl_quote=_q8(total_realized_pnl),
+            realized_pnl_pct=realized_pnl_pct,
             filled_at=exec_now,
         )
 
@@ -541,6 +554,12 @@ class PaperBroker(ExecutionBroker):
         account.realized_pnl_quote = _q8(account.realized_pnl_quote + realized_pnl)
         db.flush()
 
+        realized_pnl_pct = (
+            _q8((realized_pnl / pos.cost_basis_quote) * Decimal("100"))
+            if pos.cost_basis_quote > Decimal("0")
+            else None
+        )
+
         return ExecutionResult(
             order_id=order.id,
             client_order_id=order.client_order_id,
@@ -555,6 +574,7 @@ class PaperBroker(ExecutionBroker):
             fee=order.fee,
             fee_currency=account.quote_currency,
             realized_pnl_quote=realized_pnl,
+            realized_pnl_pct=realized_pnl_pct,
             filled_at=exec_now,
         )
 

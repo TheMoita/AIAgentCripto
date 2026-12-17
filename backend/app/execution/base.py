@@ -86,7 +86,10 @@ class ExecutionResult(BaseModel):
     notional_quote: Decimal
     fee: Decimal
     fee_currency: str
+    stop_loss_price: Optional[Decimal] = None
+    take_profit_price: Optional[Decimal] = None
     realized_pnl_quote: Optional[Decimal] = None
+    realized_pnl_pct: Optional[Decimal] = None
     filled_at: UtcDateTime
 
 

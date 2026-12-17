@@ -25,6 +25,7 @@ from app.market_data import MarketDataProvider, TickerQuote
 from app.models import PortfolioState, RiskConfig, RiskDecision, TradeSignal, _normalize_symbol
 from app.risk_engine import RiskEngine
 from app.scheduler import AnalysisCycleResult, MonitorCycleResult, TradingScheduler
+from app.services.telegram_notifier import TelegramNotifier, notify_execution_result
 from app.services.trading_service import (
     SignalNotFoundError,
     SignalStateConflictError,
@@ -290,6 +291,14 @@ class MonitorRunRequest(BaseModel):
     tickers: Optional[Dict[str, TickerQuote]] = None
 
 
+class TelegramTestResponse(BaseModel):
+    """Result of testing Telegram notification delivery."""
+
+    enabled: bool
+    sent: bool
+    detail: str
+
+
 def _to_signal_view(row: SignalRow) -> SignalView:
     return SignalView(
         id=row.id,
@@ -399,6 +408,7 @@ def create_app(
     market_data_provider: Optional[MarketDataProvider] = None,
     llm_provider: Optional[LLMProvider] = None,
     context_provider: Optional[ExternalContextProvider] = None,
+    telegram_notifier: Optional[TelegramNotifier] = None,
 ) -> FastAPI:
     """Create and configure the FastAPI application."""
     app_settings = settings or load_settings()
@@ -411,6 +421,7 @@ def create_app(
     )
     resolved_llm = llm_provider or build_llm_provider(app_settings)
     context_collector = SafeContextCollector(provider=context_provider)
+    notifier = telegram_notifier or TelegramNotifier.from_settings(app_settings)
     agent_runner = TradingAgentRunner(
         settings=app_settings,
         broker=broker,
@@ -423,12 +434,26 @@ def create_app(
         broker=broker,
         market_data=market_data,
         agent_runner=agent_runner,
+        notifier=notifier,
     )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         if app_settings.scheduler_enabled:
             scheduler.start()
+        if notifier.is_configured:
+            live_execution_mode = app_settings.execution_mode
+            try:
+                with session_factory() as session:
+                    bot_config = ensure_bot_config(session, app_settings)
+                    session.commit()
+                    live_execution_mode = bot_config.execution_mode
+            except Exception:
+                pass
+            notifier.notify_startup(
+                trading_mode=app_settings.trading_mode,
+                execution_mode=live_execution_mode,
+            )
         try:
             yield
         finally:
@@ -447,6 +472,7 @@ def create_app(
     fastapi_app.state.market_data = market_data
     fastapi_app.state.agent_runner = agent_runner
     fastapi_app.state.scheduler = scheduler
+    fastapi_app.state.telegram_notifier = notifier
 
     @fastapi_app.exception_handler(StarletteHTTPException)
     async def http_exception_handler(
@@ -696,6 +722,13 @@ def create_app(
                     ticker=ticker,
                 )
                 session.commit()
+                if execution is not None:
+                    notify_execution_result(
+                        notifier,
+                        execution,
+                        app_settings.trading_mode,
+                        reason=row.rationale or "",
+                    )
                 return SignalActionResponse(
                     signal=_to_signal_view(row),
                     execution=execution,
@@ -791,6 +824,13 @@ def create_app(
                 auto_execute=payload.auto_execute,
             )
             session.commit()
+            if execution is not None:
+                notify_execution_result(
+                    notifier,
+                    execution,
+                    app_settings.trading_mode,
+                    reason=row.rationale or "",
+                )
             return SignalActionResponse(
                 signal=_to_signal_view(row),
                 risk_decision=decision,
@@ -879,6 +919,39 @@ def create_app(
     ) -> MonitorCycleResult:
         tickers_override = payload.tickers if payload is not None else None
         return scheduler.run_monitor_cycle(tickers_override=tickers_override)
+
+    @fastapi_app.post(
+        "/api/v1/notifications/telegram/test",
+        response_model=TelegramTestResponse,
+        dependencies=[Depends(require_api_auth)],
+    )
+    def test_telegram_notification() -> TelegramTestResponse:
+        if not app_settings.telegram_enabled:
+            return TelegramTestResponse(
+                enabled=False,
+                sent=False,
+                detail="Telegram notifications are disabled (TELEGRAM_ENABLED=false).",
+            )
+        if not notifier.is_configured:
+            return TelegramTestResponse(
+                enabled=True,
+                sent=False,
+                detail="Telegram is enabled, but TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID is missing.",
+            )
+        test_message = (
+            f"🔔 <b>CAIA Teste Telegram</b>\n"
+            f"• Modo ativo: <code>{app_settings.trading_mode}</code>"
+        )
+        sent = notifier.send(test_message)
+        return TelegramTestResponse(
+            enabled=True,
+            sent=sent,
+            detail=(
+                "Test message sent successfully."
+                if sent
+                else "Failed to send Telegram test message. Check backend logs."
+            ),
+        )
 
     return fastapi_app
 

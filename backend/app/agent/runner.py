@@ -5,7 +5,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Collection, Dict, FrozenSet, Optional, Set
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -15,7 +15,7 @@ from app.agent.schemas import parse_agent_output_json
 from app.config import Settings
 from app.db.models import AgentRunRow, BotConfigRow
 from app.db.session import ensure_bot_config
-from app.execution.base import OpenPositionView
+from app.execution.base import ExecutionResult, OpenPositionView
 from app.execution.paper_broker import PaperBroker
 from app.market_data import IndicatorSnapshot, MarketDataProvider, TickerQuote
 from app.services.trading_service import submit_paper_signal
@@ -50,6 +50,8 @@ class AgentRunOutcome(BaseModel):
     signal_id: Optional[str] = None
     signal_status: Optional[str] = None
     error_message: Optional[str] = None
+    execution_result: Optional[ExecutionResult] = Field(default=None, exclude=True)
+    signal_reasoning: Optional[str] = Field(default=None, exclude=True)
 
 
 class TradingAgentRunner:
@@ -326,7 +328,7 @@ class TradingAgentRunner:
             )
 
         trade_signal = parsed_output.to_trade_signal()
-        signal_row, _, _, _ = submit_paper_signal(
+        signal_row, _, execution_result, _ = submit_paper_signal(
             session=session,
             settings=self._settings,
             broker=self._broker,
@@ -374,4 +376,6 @@ class TradingAgentRunner:
             signal_id=signal_row.id,
             signal_status=signal_row.status,
             error_message=None,
+            execution_result=execution_result,
+            signal_reasoning=signal_row.rationale,
         )
