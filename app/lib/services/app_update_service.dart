@@ -3,8 +3,10 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
+import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path_provider/path_provider.dart';
 
 import '../models/app_release_info.dart';
@@ -31,6 +33,20 @@ class MethodChannelApkInstaller implements ApkInstallerPlatform {
 
   @override
   Future<InstalledAppVersion> getInstalledVersion() async {
+    try {
+      final info = await PackageInfo.fromPlatform();
+      final versionName = info.version.trim().isEmpty ? '1.0.0' : info.version.trim();
+      final buildNumber = int.tryParse(info.buildNumber.trim()) ?? 1;
+      return InstalledAppVersion(
+        versionName: versionName,
+        buildNumber: buildNumber,
+      );
+    } on MissingPluginException {
+      // Fallback to native updater channel when PackageInfo plugin isn't registered.
+    } catch (_) {
+      // Fall through to method channel fallback.
+    }
+
     try {
       final raw = await _channel.invokeMapMethod<String, dynamic>('getAppVersion');
       if (raw == null) {
@@ -116,7 +132,7 @@ class GitHubAppUpdateService implements AppUpdateService {
         uri,
         headers: const {
           'Accept': 'application/vnd.github+json',
-          'User-Agent': 'AIAgentCripto-Android',
+          'User-Agent': 'CAIA-Android',
         },
       ).timeout(_timeout);
     } on TimeoutException {
@@ -132,15 +148,27 @@ class GitHubAppUpdateService implements AppUpdateService {
     }
 
     if (response.statusCode == 404) {
-      return UpdateCheckResult(
-        installedVersion: installed,
-        latestRelease: null,
-        hasUpdate: false,
+      throw UpdateException(
+        'GitHub devolveu HTTP 404 para $repository: repositório privado ou sem release pública marcada como Latest (verifica Draft/Pre-release).',
+      );
+    }
+    if (response.statusCode == 403) {
+      final remaining = response.headers['x-ratelimit-remaining'];
+      final lowerBody = response.body.toLowerCase();
+      if (remaining == '0' || lowerBody.contains('rate limit')) {
+        throw const UpdateException(
+          'GitHub devolveu HTTP 403: limite de pedidos da API excedido. Tenta novamente mais tarde.',
+        );
+      }
+      throw const UpdateException(
+        'GitHub devolveu HTTP 403: acesso negado à API de releases.',
       );
     }
     if (response.statusCode < 200 || response.statusCode >= 300) {
+      final apiMessage = _extractGitHubErrorMessage(response.body);
+      final suffix = apiMessage == null ? '' : ' ($apiMessage)';
       throw UpdateException(
-        'GitHub Releases devolveu HTTP ${response.statusCode}.',
+        'GitHub Releases devolveu HTTP ${response.statusCode}$suffix.',
       );
     }
 
@@ -151,10 +179,8 @@ class GitHubAppUpdateService implements AppUpdateService {
 
     final tagName = (decoded['tag_name'] ?? '').toString().trim();
     if (tagName.isEmpty) {
-      return UpdateCheckResult(
-        installedVersion: installed,
-        latestRelease: null,
-        hasUpdate: false,
+      throw const UpdateException(
+        'A release obtida do GitHub não tem tag_name válido.',
       );
     }
 
@@ -162,20 +188,10 @@ class GitHubAppUpdateService implements AppUpdateService {
         .whereType<Map<String, dynamic>>()
         .toList();
 
-    Map<String, dynamic>? apkAsset;
-    for (final asset in assets) {
-      final name = (asset['name'] ?? '').toString();
-      if (name.toLowerCase().endsWith('.apk')) {
-        apkAsset = asset;
-        break;
-      }
-    }
-
+    final apkAsset = selectApkAsset(assets);
     if (apkAsset == null) {
-      return UpdateCheckResult(
-        installedVersion: installed,
-        latestRelease: null,
-        hasUpdate: false,
+      throw UpdateException(
+        'Release $tagName encontrada no GitHub, mas não tem nenhum ficheiro .apk anexado.',
       );
     }
 
@@ -194,12 +210,13 @@ class GitHubAppUpdateService implements AppUpdateService {
       }
     }
 
-    final version = tagName.startsWith('v') || tagName.startsWith('V')
-        ? tagName.substring(1)
-        : tagName;
+    final parsedRemote = parseSemVer(tagName);
+    final normalizedVersion =
+        '${parsedRemote.major}.${parsedRemote.minor}.${parsedRemote.patch}'
+        '${parsedRemote.build != null ? '+${parsedRemote.build}' : ''}';
     final release = AppReleaseInfo(
       tagName: tagName,
-      version: version,
+      version: normalizedVersion,
       releaseNotes: (decoded['body'] ?? '').toString().trim(),
       apkName: apkName,
       apkDownloadUrl: apkUrl,
@@ -210,12 +227,34 @@ class GitHubAppUpdateService implements AppUpdateService {
           : null,
     );
 
-    final hasUpdate = isNewerVersion(release.version, installed.versionName);
+    final hasUpdate = isNewerVersion(
+      tagName,
+      installed.versionName,
+      currentBuildNumber: installed.buildNumber,
+    );
+    debugPrint(
+      '[AppUpdate] local=${installed.displayLabel} remote=${release.tagName} hasUpdate=$hasUpdate',
+    );
     return UpdateCheckResult(
       installedVersion: installed,
       latestRelease: release,
       hasUpdate: hasUpdate,
     );
+  }
+
+  String? _extractGitHubErrorMessage(String body) {
+    try {
+      final decoded = jsonDecode(body);
+      if (decoded is Map<String, dynamic>) {
+        final msg = decoded['message']?.toString().trim();
+        if (msg != null && msg.isNotEmpty) {
+          return msg;
+        }
+      }
+    } catch (_) {
+      // Ignore non-JSON error bodies.
+    }
+    return null;
   }
 
   @override

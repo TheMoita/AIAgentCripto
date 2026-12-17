@@ -80,10 +80,15 @@ jobs:
         run: |
           if [[ "${{ github.event_name }}" == "push" ]]; then
             RAW_TAG="${GITHUB_REF_NAME}"
-            VERSION_NAME="${RAW_TAG#v}"
           else
-            RAW_INPUT="${{ inputs.version }}"
-            VERSION_NAME="${RAW_INPUT#v}"
+            RAW_TAG="${{ inputs.version }}"
+          fi
+
+          CLEAN_TAG="${RAW_TAG#[vV]}"
+          VERSION_NAME="${CLEAN_TAG%%+*}"
+          TAG_BUILD=""
+          if [[ "$CLEAN_TAG" == *"+"* ]]; then
+            TAG_BUILD="${CLEAN_TAG#*+}"
           fi
 
           if [[ -z "$VERSION_NAME" ]]; then
@@ -94,32 +99,47 @@ jobs:
           INPUT_BUILD="${{ inputs.build_number }}"
           if [[ -n "$INPUT_BUILD" ]]; then
             BUILD_NUMBER="$INPUT_BUILD"
+          elif [[ -n "$TAG_BUILD" ]]; then
+            BUILD_NUMBER="$TAG_BUILD"
           else
             BUILD_NUMBER="${{ github.run_number }}"
           fi
 
+          if ! [[ "$BUILD_NUMBER" =~ ^[0-9]+$ ]] || [[ "$BUILD_NUMBER" -lt 1 ]]; then
+            echo "Invalid build_number '$BUILD_NUMBER'; must be integer >= 1" >&2
+            exit 1
+          fi
+
           echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
-          echo "tag_name=v$VERSION_NAME" >> "$GITHUB_OUTPUT"
+          echo "tag_name=v$CLEAN_TAG" >> "$GITHUB_OUTPUT"
           echo "build_number=$BUILD_NUMBER" >> "$GITHUB_OUTPUT"
 
-      - name: Configure Android release signing (if keystore secret provided)
+      - name: Configure Android release signing (fail if keystore secrets missing)
         shell: bash
         env:
-          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_BASE64 || secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASSWORD || secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS_VAL: ${{ secrets.KEY_ALIAS || secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.KEY_PASSWORD || secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          if [[ -n "$KEYSTORE_B64" ]]; then
-            KEYSTORE_FILE="${RUNNER_TEMP}/release-keystore.jks"
-            echo "$KEYSTORE_B64" | base64 --decode > "$KEYSTORE_FILE"
-            echo "ANDROID_KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
-            echo "ANDROID_KEYSTORE_PASSWORD=$KEYSTORE_PASS" >> "$GITHUB_ENV"
-            echo "ANDROID_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
-            echo "ANDROID_KEY_PASSWORD=$KEY_PASS" >> "$GITHUB_ENV"
-          else
-            echo "ANDROID_KEYSTORE_BASE64 not set; release APK will use debug signing fallback."
+          if [[ -z "$KEYSTORE_B64" || -z "$KEYSTORE_PASS" || -z "$KEY_ALIAS_VAL" || -z "$KEY_PASS" ]]; then
+            echo "::error::Secrets de assinatura Android em falta (KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD). Sem keystore fixa, updates APK falham ou perdem os dados." >&2
+            exit 1
           fi
+          KEYSTORE_FILE="${RUNNER_TEMP}/release-keystore.jks"
+          printf '%s' "$KEYSTORE_B64" | tr -d '\n\r ' | base64 --decode > "$KEYSTORE_FILE"
+
+          cat <<EOF > app/android/key.properties
+          storePassword=${KEYSTORE_PASS}
+          keyPassword=${KEY_PASS}
+          keyAlias=${KEY_ALIAS_VAL}
+          storeFile=${KEYSTORE_FILE}
+          EOF
+
+          echo "KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+          echo "KEYSTORE_PASSWORD=$KEYSTORE_PASS" >> "$GITHUB_ENV"
+          echo "KEY_ALIAS=$KEY_ALIAS_VAL" >> "$GITHUB_ENV"
+          echo "KEY_PASSWORD=$KEY_PASS" >> "$GITHUB_ENV"
 
       - name: Build Android Release APK
         working-directory: app

@@ -9,6 +9,7 @@ import 'package:ai_agent_cripto_app/services/config_storage.dart';
 import 'package:ai_agent_cripto_app/state/app_controller.dart';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -31,17 +32,127 @@ class _FakeInstallerPlatform implements ApkInstallerPlatform {
 }
 
 void main() {
-  group('SemVer comparison', () {
-    test('detects newer versions accurately', () {
-      expect(isNewerVersion('1.0.1', '1.0.0'), isTrue);
-      expect(isNewerVersion('v1.10.0', 'v1.2.0'), isTrue);
+  group('SemVer comparison & asset selection', () {
+    test('compares major, minor, patch and build numbers numerically', () {
+      expect(isNewerVersion('v1.0.10', '1.0.2'), isTrue);
+      expect(isNewerVersion('1.0.2', 'v1.0.10'), isFalse);
+      expect(isNewerVersion('v1.0.1', '1.0.0'), isTrue);
+      expect(isNewerVersion(' V2.0.0 ', '1.9.9'), isTrue);
       expect(isNewerVersion('2.0.0+15', '1.9.9'), isTrue);
+      expect(isNewerVersion('1.2.0+5', '1.2.0'), isTrue);
+      expect(
+        isNewerVersion('v1.2.0+6', '1.2.0', currentBuildNumber: 5),
+        isTrue,
+      );
+      expect(
+        isNewerVersion('v1.2.0+5', '1.2.0', currentBuildNumber: 5),
+        isFalse,
+      );
       expect(isNewerVersion('v1.0.0', '1.0.0'), isFalse);
       expect(isNewerVersion('0.9.9', '1.0.0'), isFalse);
+    });
+
+    test('selects APK asset resiliently by content_type or extension', () {
+      final selectedByMime = selectApkAsset([
+        {
+          'name': 'release-manifest.json',
+          'content_type': 'application/json',
+          'browser_download_url': 'https://example.com/manifest.json',
+        },
+        {
+          'name': 'caia-android.apk.sha256',
+          'content_type': 'text/plain',
+          'browser_download_url': 'https://example.com/caia.apk.sha256',
+        },
+        {
+          'name': 'caia-v1.0.10-universal',
+          'content_type': 'application/vnd.android.package-archive',
+          'browser_download_url': 'https://example.com/caia-v1.0.10.apk',
+        },
+      ]);
+      expect(selectedByMime?['name'], 'caia-v1.0.10-universal');
+
+      final none = selectApkAsset([
+        {
+          'name': 'source.zip',
+          'content_type': 'application/zip',
+          'browser_download_url': 'https://example.com/source.zip',
+        },
+      ]);
+      expect(none, isNull);
     });
   });
 
   group('GitHubAppUpdateService', () {
+    test('surfaces clear UpdateException on 404, 403 rate limit, and missing APK', () async {
+      final installer = _FakeInstallerPlatform();
+
+      final service404 = GitHubAppUpdateService(
+        installer: installer,
+        httpClient: MockClient(
+          (_) async => http.Response('{"message":"Not Found"}', 404),
+        ),
+      );
+      await expectLater(
+        service404.checkForUpdate(),
+        throwsA(
+          isA<UpdateException>().having(
+            (e) => e.message,
+            'message',
+            allOf(contains('HTTP 404'), contains('Draft/Pre-release')),
+          ),
+        ),
+      );
+
+      final service403 = GitHubAppUpdateService(
+        installer: installer,
+        httpClient: MockClient(
+          (_) async => http.Response(
+            '{"message":"API rate limit exceeded"}',
+            403,
+            headers: {'x-ratelimit-remaining': '0'},
+          ),
+        ),
+      );
+      await expectLater(
+        service403.checkForUpdate(),
+        throwsA(
+          isA<UpdateException>().having(
+            (e) => e.message,
+            'message',
+            contains('HTTP 403'),
+          ),
+        ),
+      );
+
+      final serviceNoApk = GitHubAppUpdateService(
+        installer: installer,
+        httpClient: MockClient(
+          (_) async => http.Response(
+            jsonEncode({
+              'tag_name': 'v1.0.9',
+              'assets': [
+                {
+                  'name': 'notes.txt',
+                  'browser_download_url': 'https://example.com/notes.txt',
+                }
+              ],
+            }),
+            200,
+          ),
+        ),
+      );
+      await expectLater(
+        serviceNoApk.checkForUpdate(),
+        throwsA(
+          isA<UpdateException>().having(
+            (e) => e.message,
+            'message',
+            contains('.apk'),
+          ),
+        ),
+      );
+    });
     test('checks latest release, verifies SHA-256, and installs APK', () async {
       final tmpDir = await Directory.systemTemp.createTemp('apk_update_ok_');
       addTearDown(() async {
@@ -231,4 +342,113 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets(
+    'SettingsScreen shows explicit error on failed release check and local vs remote when up-to-date',
+    (WidgetTester tester) async {
+      final updateService = FakeAppUpdateService(
+        installedVersion: const InstalledAppVersion(
+          versionName: '1.0.8',
+          buildNumber: 8,
+        ),
+        hasUpdate: false,
+        checkError: const UpdateException(
+          'GitHub devolveu HTTP 404 para TheMoita/AIAgentCripto.',
+        ),
+      );
+
+      final store = InMemoryStringStore();
+      final storage = ConfigStorage(secureStore: store, localStore: store);
+      await storage.save(
+        baseUrl: 'http://192.168.1.50:8000',
+        apiToken: 'token-ok',
+      );
+      final controller = AppController(
+        storage: storage,
+        apiService: FakeTradingApiService(),
+        updateService: updateService,
+      );
+      addTearDown(controller.dispose);
+      await controller.initialize();
+
+      await tester.pumpWidget(AIAgentCriptoApp(controller: controller));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('nav_tab_settings')));
+      await tester.pumpAndSettle();
+
+      final settingsScrollable = find
+          .descendant(
+            of: find.byType(SettingsScreen),
+            matching: find.byType(Scrollable),
+          )
+          .first;
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('check_update_button')),
+        200,
+        scrollable: settingsScrollable,
+      );
+
+      // 1. Error check surfaces in red error box
+      await tester.tap(find.byKey(const Key('check_update_button')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('update_check_error_box')), findsOneWidget);
+      expect(
+        find.textContaining('HTTP 404'),
+        findsWidgets,
+      );
+
+      // 2. Up-to-date check displays both local and remote versions
+      updateService.checkError = null;
+      updateService.latestRelease = const AppReleaseInfo(
+        tagName: 'v1.0.8',
+        version: '1.0.8',
+        releaseNotes: '',
+        apkName: 'aiagentcripto-v1.0.8.apk',
+        apkDownloadUrl: 'https://example.com/v1.0.8.apk',
+        apkSizeBytes: 1024,
+      );
+      await tester.tap(find.byKey(const Key('check_update_button')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('update_check_error_box')), findsNothing);
+      expect(
+        find.textContaining('local: v1.0.8 (build 8) · remota: v1.0.8'),
+        findsWidgets,
+      );
+    },
+  );
+
+  test('ConfigStorage preserves baseUrl when secure store throws on read', () async {
+    final localStore = InMemoryStringStore();
+    await localStore.setString(
+      ConfigStorage.baseUrlKey,
+      'https://vps.example.com:8000',
+    );
+    final failingSecureStore = _ThrowingSecureStore();
+    final storage = ConfigStorage(
+      secureStore: failingSecureStore,
+      localStore: localStore,
+    );
+
+    final loaded = await storage.load();
+    expect(loaded.baseUrl, 'https://vps.example.com:8000');
+    expect(loaded.apiToken, '');
+    expect(
+      await localStore.getString(ConfigStorage.baseUrlKey),
+      'https://vps.example.com:8000',
+    );
+  });
+}
+
+class _ThrowingSecureStore implements SecureStringStore {
+  @override
+  Future<void> delete(String key) async {}
+
+  @override
+  Future<String?> read(String key) async {
+    throw PlatformException(code: 'DECRYPT_ERROR', message: 'Keystore changed');
+  }
+
+  @override
+  Future<void> write(String key, String value) async {}
 }

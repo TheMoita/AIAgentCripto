@@ -566,13 +566,38 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         ),
                       ],
                       if (widget.controller.updateStatusMessage != null) ...[
-                        const SizedBox(height: 8),
-                        Text(
-                          widget.controller.updateStatusMessage!,
-                          style: theme.textTheme.bodySmall?.copyWith(
-                            color: PhantomColors.textSecondary,
+                        const SizedBox(height: 10),
+                        if (widget.controller.updateCheckFailed)
+                          Container(
+                            key: const Key('update_check_error_box'),
+                            width: double.infinity,
+                            padding: const EdgeInsets.all(10),
+                            decoration: BoxDecoration(
+                              color: PhantomColors.negative.withValues(
+                                alpha: 0.12,
+                              ),
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(
+                                color: PhantomColors.negative.withValues(
+                                  alpha: 0.35,
+                                ),
+                              ),
+                            ),
+                            child: Text(
+                              widget.controller.updateStatusMessage!,
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: PhantomColors.negative,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          )
+                        else
+                          Text(
+                            widget.controller.updateStatusMessage!,
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: PhantomColors.textSecondary,
+                            ),
                           ),
-                        ),
                       ],
                     ],
                   ),

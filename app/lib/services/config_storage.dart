@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -99,7 +100,15 @@ class ConfigStorage {
 
   Future<AppConnectionConfig> load() async {
     final rawUrl = await _localStore.getString(baseUrlKey);
-    final rawToken = await _secureStore.read(apiTokenKey);
+    String? rawToken;
+    try {
+      rawToken = await _secureStore.read(apiTokenKey);
+    } catch (exc) {
+      debugPrint(
+        '[ConfigStorage] Failed to read secure token (preserving baseUrl): $exc',
+      );
+      rawToken = null;
+    }
     final normalizedUrl = _normalizeUrl(rawUrl);
     return AppConnectionConfig(
       baseUrl: normalizedUrl,

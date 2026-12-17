@@ -147,6 +147,9 @@ class AppController extends ChangeNotifier {
   String? _updateStatusMessage;
   String? get updateStatusMessage => _updateStatusMessage;
 
+  bool _updateCheckFailed = false;
+  bool get updateCheckFailed => _updateCheckFailed;
+
   Future<void> initialize() async {
     _isInitializing = true;
     notifyListeners();
@@ -591,6 +594,7 @@ class AppController extends ChangeNotifier {
   Future<ActionFeedback> checkForAppUpdate() async {
     _isCheckingUpdate = true;
     _updateStatusMessage = null;
+    _updateCheckFailed = false;
     notifyListeners();
 
     try {
@@ -599,19 +603,21 @@ class AppController extends ChangeNotifier {
       _updateCheck = result;
       if (result.hasUpdate && result.latestRelease != null) {
         _updateStatusMessage =
-            'Nova versão disponível: ${result.latestRelease!.tagName}';
+            'Nova versão disponível: ${result.latestRelease!.tagName} (local: ${result.installedVersion.displayLabel}).';
         return ActionFeedback(
           success: true,
           message: _updateStatusMessage!,
         );
       }
+      final remoteLabel = result.latestRelease?.tagName ?? 'N/A';
       _updateStatusMessage =
-          'A app já está atualizada (${result.installedVersion.displayLabel}).';
+          'Já tens a versão mais recente — local: ${result.installedVersion.displayLabel} · remota: $remoteLabel.';
       return ActionFeedback(
         success: true,
         message: _updateStatusMessage!,
       );
     } on UpdateException catch (exc) {
+      _updateCheckFailed = true;
       _updateStatusMessage = exc.message;
       return ActionFeedback(success: false, message: exc.message);
     } finally {
