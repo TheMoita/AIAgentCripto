@@ -94,7 +94,10 @@ class TradingScheduler:
         self._broker = broker
         self._market_data = market_data
         self._agent_runner = agent_runner
-        self._scanner = scanner or DynamicMarketScanner(market_data)
+        self._scanner = scanner or DynamicMarketScanner(
+            market_data,
+            pair_blacklist=settings.scanner_pair_blacklist,
+        )
         self._notifier = notifier
         self._hybrid_trigger = hybrid_trigger or HybridTriggerDetector(
             enabled=settings.hybrid_trigger_enabled,

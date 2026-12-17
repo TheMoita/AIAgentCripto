@@ -8,10 +8,11 @@ from typing import Dict, FrozenSet, Literal, Mapping, Optional, Tuple, Union
 from dotenv import dotenv_values
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from app.models import RiskConfig
+from app.models import RiskConfig, _normalize_symbol
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 DEFAULT_ENV_FILE = BACKEND_DIR / ".env"
+_ALLOWED_THINKING_LEVELS = ("minimal", "low", "medium", "high", "xhigh")
 
 
 def _parse_bool(raw: Optional[str], default: bool) -> bool:
@@ -46,6 +47,29 @@ def _parse_optional_int(raw: Optional[str]) -> Optional[int]:
     return int(raw.strip())
 
 
+def _parse_optional_thinking_level(raw: Optional[str]) -> Optional[str]:
+    if raw is None or raw.strip() == "":
+        return None
+    normalized = raw.strip().lower()
+    if normalized not in _ALLOWED_THINKING_LEVELS:
+        raise ValueError(
+            f"Invalid LLM_THINKING_LEVEL '{raw}'. Allowed: {', '.join(_ALLOWED_THINKING_LEVELS)}."
+        )
+    return normalized
+
+
+def _parse_pair_blacklist(raw: Optional[str]) -> FrozenSet[str]:
+    if raw is None or raw.strip() == "":
+        return frozenset({"NVDAB/USDT"})
+    items = []
+    for item in raw.split(","):
+        cleaned = item.strip().upper()
+        if not cleaned:
+            continue
+        items.append(_normalize_symbol(cleaned) if "/" in cleaned else cleaned)
+    return frozenset(items)
+
+
 class Settings(BaseModel):
     """Runtime settings with strict startup guards for trading mode and market type."""
 
@@ -75,6 +99,9 @@ class Settings(BaseModel):
     scanner_min_volume_usdt: Decimal = Field(
         default=Decimal("50000000"), gt=Decimal("0")
     )
+    scanner_pair_blacklist: FrozenSet[str] = Field(
+        default_factory=lambda: frozenset({"NVDAB/USDT"})
+    )
     kill_switch: bool = False
 
     paper_initial_balance_usdt: Decimal = Field(
@@ -91,12 +118,13 @@ class Settings(BaseModel):
     llm_fallback_models: Tuple[str, ...] = ()
     llm_api_key: Optional[str] = Field(default=None)
     llm_base_url: Optional[str] = Field(default=None)
-    llm_timeout_seconds: float = Field(default=25.0, gt=0.0, le=300.0)
+    llm_timeout_seconds: float = Field(default=18.0, gt=0.0, le=300.0)
     llm_max_retries: int = Field(default=3, ge=0, le=5)
     llm_retry_jitter_max_seconds: float = Field(default=1.5, ge=0.0, le=5.0)
     llm_retry_max_delay_seconds: float = Field(default=30.0, ge=1.0, le=120.0)
-    llm_max_output_tokens: int = Field(default=1024, ge=64, le=65536)
+    llm_max_output_tokens: int = Field(default=2048, ge=64, le=65536)
     llm_thinking_budget: Optional[int] = Field(default=None, ge=0)
+    llm_thinking_level: Optional[str] = Field(default=None)
     llm_symbol_delay_seconds: float = Field(default=3.0, ge=0.0, le=60.0)
     max_daily_llm_calls: int = Field(default=30, ge=1)
     analysis_timeframe: str = Field(default="4h", min_length=1)
@@ -155,6 +183,13 @@ class Settings(BaseModel):
                 f"Invalid EXECUTION_MODE '{value}'. Allowed modes: COPILOT, AUTONOMOUS."
             )
         return normalized
+
+    @field_validator("llm_thinking_level", mode="before")
+    @classmethod
+    def normalize_thinking_level(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        return _parse_optional_thinking_level(str(value))
 
     @field_validator("universe_mode", mode="before")
     @classmethod
@@ -265,6 +300,9 @@ def load_settings(
         scanner_min_volume_usdt=Decimal(
             source.get("SCANNER_MIN_VOLUME_USDT", "50000000")
         ),
+        scanner_pair_blacklist=_parse_pair_blacklist(
+            source.get("SCANNER_PAIR_BLACKLIST")
+        ),
         kill_switch=_parse_bool(source.get("KILL_SWITCH"), default=False),
         paper_initial_balance_usdt=Decimal(
             source.get("PAPER_INITIAL_BALANCE_USDT", "1000.00000000")
@@ -279,7 +317,7 @@ def load_settings(
         llm_fallback_models=_parse_model_list(source.get("LLM_FALLBACK_MODELS")),
         llm_api_key=source.get("LLM_API_KEY"),
         llm_base_url=source.get("LLM_BASE_URL"),
-        llm_timeout_seconds=float(source.get("LLM_TIMEOUT_SECONDS", "25")),
+        llm_timeout_seconds=float(source.get("LLM_TIMEOUT_SECONDS", "18")),
         llm_max_retries=int(source.get("LLM_MAX_RETRIES", "3")),
         llm_retry_jitter_max_seconds=float(
             source.get("LLM_RETRY_JITTER_MAX_SECONDS", "1.5")
@@ -287,8 +325,11 @@ def load_settings(
         llm_retry_max_delay_seconds=float(
             source.get("LLM_RETRY_MAX_DELAY_SECONDS", "30")
         ),
-        llm_max_output_tokens=int(source.get("LLM_MAX_OUTPUT_TOKENS", "1024")),
+        llm_max_output_tokens=int(source.get("LLM_MAX_OUTPUT_TOKENS", "2048")),
         llm_thinking_budget=_parse_optional_int(source.get("LLM_THINKING_BUDGET")),
+        llm_thinking_level=_parse_optional_thinking_level(
+            source.get("LLM_THINKING_LEVEL")
+        ),
         llm_symbol_delay_seconds=float(source.get("LLM_SYMBOL_DELAY_SECONDS", "3")),
         max_daily_llm_calls=int(source.get("MAX_DAILY_LLM_CALLS", "30")),
         analysis_timeframe=source.get("ANALYSIS_TIMEFRAME", "4h").strip(),

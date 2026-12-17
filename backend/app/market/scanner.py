@@ -3,7 +3,7 @@
 import logging
 import threading
 from decimal import Decimal, ROUND_HALF_UP
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Collection, Dict, FrozenSet, Iterable, List, Optional, Sequence, Tuple
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -61,14 +61,28 @@ _EXCLUDED_BASE_CURRENCIES = frozenset(
 )
 _LEVERAGED_SUFFIXES_LONG = ("UP", "DOWN", "BULL", "BEAR")
 _LEVERAGED_SUFFIXES_SHORT = ("3L", "3S", "5L", "5S")
+DEFAULT_SCANNER_PAIR_BLACKLIST: FrozenSet[str] = frozenset({"NVDAB/USDT"})
 
 
 def _q8(value: Decimal) -> Decimal:
     return value.quantize(_QUANT_8, rounding=ROUND_HALF_UP)
 
 
-def is_eligible_spot_usdt_symbol(symbol: str) -> bool:
-    """Return True if symbol is a non-stablecoin, non-leveraged Spot BASE/USDT pair."""
+def _normalize_blacklist(pair_blacklist: Optional[Collection[str]]) -> FrozenSet[str]:
+    source = DEFAULT_SCANNER_PAIR_BLACKLIST if pair_blacklist is None else pair_blacklist
+    normalized = set()
+    for raw in source:
+        cleaned = str(raw).strip().upper()
+        if not cleaned:
+            continue
+        normalized.add(_normalize_symbol(cleaned) if "/" in cleaned else cleaned)
+    return frozenset(normalized)
+
+
+def is_eligible_spot_usdt_symbol(
+    symbol: str, pair_blacklist: Optional[Collection[str]] = None
+) -> bool:
+    """Return True if symbol is a non-stablecoin, non-leveraged, non-blacklisted Spot BASE/USDT pair."""
     raw = str(symbol).strip().upper()
     if ":" in raw or "/" not in raw:
         return False
@@ -77,6 +91,10 @@ def is_eligible_spot_usdt_symbol(symbol: str) -> bool:
         return False
     base, quote = parts[0].strip(), parts[1].strip()
     if quote != "USDT" or not base:
+        return False
+    normalized_pair = f"{base}/{quote}"
+    effective_blacklist = _normalize_blacklist(pair_blacklist)
+    if normalized_pair in effective_blacklist or base in effective_blacklist:
         return False
     if base in _EXCLUDED_BASE_CURRENCIES:
         return False
@@ -188,9 +206,11 @@ class DynamicMarketScanner:
         self,
         market_data: MarketDataProvider,
         top_liquid_limit: int = 20,
+        pair_blacklist: Optional[Collection[str]] = None,
     ) -> None:
         self._market_data = market_data
         self._top_liquid_limit = top_liquid_limit
+        self._pair_blacklist = _normalize_blacklist(pair_blacklist)
         self._cache_lock = threading.Lock()
         self._cached_candidates: List[str] = []
 
@@ -241,7 +261,9 @@ class DynamicMarketScanner:
 
             liquid_pairs: List[Tuple[str, Decimal]] = []
             for raw_symbol, raw_ticker in tickers_map.items():
-                if not is_eligible_spot_usdt_symbol(raw_symbol):
+                if not is_eligible_spot_usdt_symbol(
+                    raw_symbol, pair_blacklist=self._pair_blacklist
+                ):
                     continue
                 if isinstance(raw_ticker, dict) and raw_ticker.get("active") is False:
                     continue

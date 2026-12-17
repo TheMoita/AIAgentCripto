@@ -13,14 +13,23 @@ from alembic import command
 from alembic.config import Config
 
 from app.agent.context import ExternalContextProvider, SafeContextCollector
-from app.agent.providers import GeminiLLMProvider, SYSTEM_PROMPT, build_llm_provider
+from app.agent.providers import (
+    AGENT_SIGNAL_GEMINI_RESPONSE_SCHEMA,
+    GeminiLLMProvider,
+    SYSTEM_PROMPT,
+    _build_http_timeout,
+    build_llm_provider,
+)
 from app.agent.runner import TradingAgentRunner
 from app.config import Settings, load_settings
-from app.db.session import create_db_engine, create_session_factory
+from app.db.models import AgentRunRow
+from app.db.session import create_db_engine, create_session_factory, ensure_bot_config
 from app.execution.paper_broker import PaperBroker
+from app.market.scanner import DynamicMarketScanner, is_eligible_spot_usdt_symbol
 from app.market_data import MarketDataProvider
 from app.scheduler import TradingScheduler, compute_next_analysis_wait_seconds
 from app.services.telegram_notifier import TelegramNotifier
+from sqlalchemy import select
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 
@@ -455,3 +464,403 @@ def test_analysis_schedule_staggers_past_4h_candle_boundary() -> None:
         )
         == 14490.0
     )
+
+
+def test_truncated_json_max_tokens_retries_and_recovers_as_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_url = _setup_db(tmp_path, "truncated_retry.db", monkeypatch)
+    settings = _make_settings(
+        db_url,
+        llm_model="gemini-4-hydrogen",
+        llm_fallback_models=("gemini-3.5-flash-lite",),
+        llm_max_output_tokens=1024,  # even with 1024 in old .env, Gemini 4 clamps to >= 2048
+    )
+    engine = create_db_engine(db_url)
+    SessionFactory = create_session_factory(engine)
+    broker = PaperBroker(session_factory=SessionFactory, settings=settings)
+    market_data = MarketDataProvider(
+        exchange_id="binance",
+        whitelist_symbols=settings.pair_whitelist,
+        exchange_client=_StubExchange({"BTC/USDT": Decimal("50000")}),
+    )
+
+    sent_bodies: List[Dict[str, Any]] = []
+    telegram_messages: List[str] = []
+    notifier = TelegramNotifier(
+        enabled=True,
+        bot_token="12345:TG-SECRET",
+        chat_id="999",
+        http_client=httpx.Client(
+            transport=httpx.MockTransport(
+                lambda req: (
+                    telegram_messages.append(json.loads(req.content.decode("utf-8"))["text"])
+                    or httpx.Response(200, json={"ok": True})
+                )
+            )
+        ),
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent_bodies.append(json.loads(request.content.decode("utf-8")))
+        if len(sent_bodies) == 1:
+            return httpx.Response(
+                200,
+                request=request,
+                json={
+                    "candidates": [
+                        {
+                            "finishReason": "MAX_TOKENS",
+                            "content": {
+                                "parts": [
+                                    {"text": '{"action":"HOLD","symbol":"BTC/USDT","reasoning":"Tendência indefinida e'}
+                                ]
+                            },
+                        }
+                    ]
+                },
+            )
+        return _ok_gemini_json(request, "BTC/USDT")
+
+    provider = GeminiLLMProvider(
+        api_key="secret",
+        model_name="gemini-4-hydrogen",
+        fallback_models=("gemini-3.5-flash-lite",),
+        max_output_tokens=1024,
+        thinking_budget=None,
+        thinking_level=None,
+        retry_delays=(1.0,),
+        retry_jitter_max_seconds=0.0,
+        sleep_fn=lambda _: None,
+        transport=httpx.MockTransport(handler),
+    )
+    runner = TradingAgentRunner(
+        settings=settings,
+        broker=broker,
+        llm_provider=provider,
+        context_collector=SafeContextCollector(provider=_NullContextProvider()),
+        sleep_fn=lambda _: None,
+    )
+    scheduler = TradingScheduler(
+        settings=settings,
+        session_factory=SessionFactory,
+        broker=broker,
+        market_data=market_data,
+        agent_runner=runner,
+        notifier=notifier,
+    )
+
+    recorded_warnings: List[str] = []
+
+    class _WarnHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            if record.levelno >= logging.WARNING:
+                recorded_warnings.append(record.getMessage())
+
+    uv_logger = logging.getLogger("uvicorn.error")
+    warn_handler = _WarnHandler()
+    uv_logger.addHandler(warn_handler)
+    try:
+        res = scheduler.run_analysis_cycle(symbol="BTC/USDT")
+        assert len(sent_bodies) == 2
+        gen_cfg = sent_bodies[0]["generationConfig"]
+        assert gen_cfg["maxOutputTokens"] >= 2048
+        assert gen_cfg["thinkingConfig"] == {"thinkingLevel": "low"}
+        assert gen_cfg["responseMimeType"] == "application/json"
+        assert gen_cfg["responseSchema"] == AGENT_SIGNAL_GEMINI_RESPONSE_SCHEMA
+        assert "additionalProperties" not in json.dumps(gen_cfg)
+
+        assert res.items[0].status == "SUCCESS"
+        assert res.items[0].model_name == "gemini-4-hydrogen"
+        assert telegram_messages == []
+
+        warn_text = "\n".join(recorded_warnings)
+        assert "finish_reason=MAX_TOKENS" in warn_text
+        assert "Tendência indefinida" in warn_text
+
+        with SessionFactory() as session:
+            runs = session.scalars(select(AgentRunRow)).all()
+            assert len(runs) == 1
+            assert runs[0].status == "SUCCESS"
+    finally:
+        uv_logger.removeHandler(warn_handler)
+        engine.dispose()
+
+
+def test_persistent_truncated_json_fails_over_to_fallback_as_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_url = _setup_db(tmp_path, "truncated_failover.db", monkeypatch)
+    settings = _make_settings(
+        db_url,
+        llm_model="gemini-4-hydrogen",
+        llm_fallback_models=("gemini-3.5-flash-lite",),
+    )
+    engine = create_db_engine(db_url)
+    SessionFactory = create_session_factory(engine)
+    broker = PaperBroker(session_factory=SessionFactory, settings=settings)
+    market_data = MarketDataProvider(
+        exchange_id="binance",
+        whitelist_symbols=settings.pair_whitelist,
+        exchange_client=_StubExchange({"ETH/USDT": Decimal("3000")}),
+    )
+
+    calls_by_model: List[str] = []
+    telegram_messages: List[str] = []
+    notifier = TelegramNotifier(
+        enabled=True,
+        bot_token="12345:TG-SECRET",
+        chat_id="999",
+        http_client=httpx.Client(
+            transport=httpx.MockTransport(
+                lambda req: (
+                    telegram_messages.append(json.loads(req.content.decode("utf-8"))["text"])
+                    or httpx.Response(200, json={"ok": True})
+                )
+            )
+        ),
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "gemini-4-hydrogen" in request.url.path:
+            calls_by_model.append("gemini-4-hydrogen")
+            return httpx.Response(
+                200,
+                request=request,
+                json={
+                    "candidates": [
+                        {
+                            "finishReason": "MAX_TOKENS",
+                            "content": {"parts": [{"text": '{"action":"HOLD","symbol":"ETH/USDT"'}]},
+                        }
+                    ]
+                },
+            )
+        calls_by_model.append("gemini-3.5-flash-lite")
+        return _ok_gemini_json(request, "ETH/USDT")
+
+    provider = GeminiLLMProvider(
+        api_key="secret",
+        model_name="gemini-4-hydrogen",
+        fallback_models=("gemini-3.5-flash-lite",),
+        retry_delays=(1.0,),
+        retry_jitter_max_seconds=0.0,
+        sleep_fn=lambda _: None,
+        transport=httpx.MockTransport(handler),
+    )
+    runner = TradingAgentRunner(
+        settings=settings,
+        broker=broker,
+        llm_provider=provider,
+        context_collector=SafeContextCollector(provider=_NullContextProvider()),
+        sleep_fn=lambda _: None,
+    )
+    scheduler = TradingScheduler(
+        settings=settings,
+        session_factory=SessionFactory,
+        broker=broker,
+        market_data=market_data,
+        agent_runner=runner,
+        notifier=notifier,
+    )
+
+    try:
+        res = scheduler.run_analysis_cycle(symbol="ETH/USDT")
+        assert calls_by_model == [
+            "gemini-4-hydrogen",
+            "gemini-4-hydrogen",
+            "gemini-3.5-flash-lite",
+        ]
+        assert len(res.items) == 1
+        assert res.items[0].status == "SUCCESS"
+        assert res.items[0].model_name == "gemini-3.5-flash-lite"
+        assert telegram_messages == []
+    finally:
+        engine.dispose()
+
+
+def test_primary_35_flash_lite_503_fails_over_to_hydrogen_as_success_with_short_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    defaults = load_settings(env={})
+    assert defaults.llm_timeout_seconds == 18.0
+    assert defaults.llm_max_output_tokens == 2048
+    assert "NVDAB/USDT" in defaults.scanner_pair_blacklist
+
+    timeout_cfg = _build_http_timeout(defaults.llm_timeout_seconds)
+    assert timeout_cfg.read == 18.0
+    assert timeout_cfg.connect == 5.0
+
+    db_url = _setup_db(tmp_path, "bnb_503_failover.db", monkeypatch)
+    settings = _make_settings(
+        db_url,
+        llm_model="gemini-3.5-flash-lite",
+        llm_fallback_models=("gemini-4-hydrogen",),
+        universe_mode="DYNAMIC_SCANNER",
+    )
+    engine = create_db_engine(db_url)
+    SessionFactory = create_session_factory(engine)
+    broker = PaperBroker(session_factory=SessionFactory, settings=settings)
+
+    with SessionFactory() as session:
+        cfg = ensure_bot_config(session, settings)
+        cfg.universe_mode = "DYNAMIC_SCANNER"
+        session.commit()
+
+    market_data = MarketDataProvider(
+        exchange_id="binance",
+        whitelist_symbols=settings.pair_whitelist,
+        exchange_client=_StubExchange({"BNB/USDT": Decimal("620")}),
+    )
+
+    attempts: List[str] = []
+    telegram_messages: List[str] = []
+    notifier = TelegramNotifier(
+        enabled=True,
+        bot_token="12345:TG-SECRET",
+        chat_id="999",
+        http_client=httpx.Client(
+            transport=httpx.MockTransport(
+                lambda req: (
+                    telegram_messages.append(json.loads(req.content.decode("utf-8"))["text"])
+                    or httpx.Response(200, json={"ok": True})
+                )
+            )
+        ),
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "gemini-3.5-flash-lite" in request.url.path:
+            attempts.append("gemini-3.5-flash-lite")
+            return httpx.Response(503, request=request, text="Model temporarily overloaded")
+        attempts.append("gemini-4-hydrogen")
+        return _ok_gemini_json(request, "BNB/USDT")
+
+    provider = GeminiLLMProvider(
+        api_key="secret",
+        model_name="gemini-3.5-flash-lite",
+        fallback_models=("gemini-4-hydrogen",),
+        max_retries=1,
+        retry_jitter_max_seconds=0.0,
+        sleep_fn=lambda _: None,
+        transport=httpx.MockTransport(handler),
+    )
+    runner = TradingAgentRunner(
+        settings=settings,
+        broker=broker,
+        llm_provider=provider,
+        context_collector=SafeContextCollector(provider=_NullContextProvider()),
+        sleep_fn=lambda _: None,
+    )
+    scheduler = TradingScheduler(
+        settings=settings,
+        session_factory=SessionFactory,
+        broker=broker,
+        market_data=market_data,
+        agent_runner=runner,
+        notifier=notifier,
+    )
+
+    try:
+        res = scheduler.run_analysis_cycle(symbol="BNB/USDT")
+        assert attempts == [
+            "gemini-3.5-flash-lite",
+            "gemini-3.5-flash-lite",
+            "gemini-4-hydrogen",
+        ]
+        assert len(res.items) == 1
+        assert res.items[0].status == "SUCCESS"
+        assert res.items[0].model_name == "gemini-4-hydrogen"
+        assert telegram_messages == []
+
+        with SessionFactory() as session:
+            runs = session.scalars(select(AgentRunRow)).all()
+            assert len(runs) == 1
+            assert runs[0].status == "SUCCESS"
+            assert runs[0].model_name == "gemini-4-hydrogen"
+    finally:
+        engine.dispose()
+
+
+class _HygieneScannerExchange:
+    def fetch_tickers(self) -> Dict[str, Any]:
+        pairs = [
+            "NVDAB/USDT",
+            "USDC/USDT",
+            "FDUSD/USDT",
+            "TUSD/USDT",
+            "USDE/USDT",
+            "DAI/USDT",
+            "BTCUP/USDT",
+            "ETHDOWN/USDT",
+            "BTCBULL/USDT",
+            "ETHBEAR/USDT",
+            "CUSTOMBAD/USDT",
+            "BNB/USDT",
+            "ETH/USDT",
+            "SOL/USDT",
+        ]
+        return {
+            sym: {"quoteVolume": 120_000_000.0, "active": True}
+            for sym in pairs
+        }
+
+    def fetch_ohlcv(
+        self, symbol: str, timeframe: str = "4h", limit: int = 100
+    ) -> List[List[float]]:
+        return [
+            [1700000000000 + i * 14400000, 100.0, 105.0, 95.0, 101.0 + i * 0.1, 1000.0]
+            for i in range(limit)
+        ]
+
+
+def test_dynamic_scanner_hygiene_excludes_nvda_stablecoins_and_leveraged_tokens(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert is_eligible_spot_usdt_symbol("NVDAB/USDT") is False
+    assert is_eligible_spot_usdt_symbol("USDC/USDT") is False
+    assert is_eligible_spot_usdt_symbol("FDUSD/USDT") is False
+    assert is_eligible_spot_usdt_symbol("TUSD/USDT") is False
+    assert is_eligible_spot_usdt_symbol("USDE/USDT") is False
+    assert is_eligible_spot_usdt_symbol("DAI/USDT") is False
+    assert is_eligible_spot_usdt_symbol("BTCUP/USDT") is False
+    assert is_eligible_spot_usdt_symbol("ETHDOWN/USDT") is False
+    assert is_eligible_spot_usdt_symbol("BTCBULL/USDT") is False
+    assert is_eligible_spot_usdt_symbol("ETHBEAR/USDT") is False
+    assert is_eligible_spot_usdt_symbol("BNB/USDT") is True
+
+    db_url = _setup_db(tmp_path, "scanner_hygiene.db", monkeypatch)
+    custom_settings = load_settings(
+        env={
+            "DATABASE_URL": db_url,
+            "SCANNER_PAIR_BLACKLIST": "NVDAB/USDT, CUSTOMBAD/USDT",
+        }
+    )
+    engine = create_db_engine(db_url)
+    SessionFactory = create_session_factory(engine)
+    market_data = MarketDataProvider(
+        whitelist_symbols=custom_settings.pair_whitelist,
+        exchange_client=_HygieneScannerExchange(),
+    )
+    scanner = DynamicMarketScanner(
+        market_data=market_data,
+        pair_blacklist=custom_settings.scanner_pair_blacklist,
+    )
+
+    try:
+        with SessionFactory() as session:
+            cfg = ensure_bot_config(session, custom_settings)
+            cfg.universe_mode = "DYNAMIC_SCANNER"
+            cfg.scanner_max_candidates = 10
+            cfg.scanner_min_volume_usdt = Decimal("50000000")
+            session.commit()
+
+            selection = scanner.select_universe(
+                bot_config=cfg,
+                open_position_symbols=[],
+                timeframe="4h",
+            )
+            assert selection.fallback_used is False
+            assert set(selection.symbols) == {"BNB/USDT", "ETH/USDT", "SOL/USDT"}
+    finally:
+        engine.dispose()

@@ -32,10 +32,47 @@ SYSTEM_PROMPT = (
     '"stop_loss_pct":decimal|null,"take_profit_pct":decimal|null,"position_size_pct":decimal|null,'
     '"reasoning":"justificação concisa em Português de Portugal (pt-PT)"}. '
     "Keep all JSON keys, enum values (BUY, SELL, HOLD) and technical abbreviations "
-    "(EMA20, EMA50, RSI, ATR) intact, and write the \"reasoning\" field concisely in "
+    "(EMA20, EMA50, RSI, ATR) intact, and write the \"reasoning\" field concisely "
+    "(maximum 1-2 short sentences, plain text without markdown or line breaks) in "
     "European Portuguese (Português de Portugal, pt-PT). "
     "If unsure, choose HOLD."
 )
+
+AGENT_SIGNAL_GEMINI_RESPONSE_SCHEMA: Dict[str, Any] = {
+    "type": "OBJECT",
+    "properties": {
+        "action": {"type": "STRING", "enum": ["BUY", "SELL", "HOLD"]},
+        "symbol": {"type": "STRING"},
+        "timeframe": {"type": "STRING"},
+        "confidence": {"type": "NUMBER"},
+        "stop_loss_pct": {"type": "NUMBER", "nullable": True},
+        "take_profit_pct": {"type": "NUMBER", "nullable": True},
+        "position_size_pct": {"type": "NUMBER", "nullable": True},
+        "reasoning": {"type": "STRING"},
+    },
+    "required": [
+        "action",
+        "symbol",
+        "timeframe",
+        "confidence",
+        "stop_loss_pct",
+        "take_profit_pct",
+        "position_size_pct",
+        "reasoning",
+    ],
+}
+
+
+def _build_http_timeout(timeout_seconds: float) -> httpx.Timeout:
+    """Build strict connect/read/write/pool httpx.Timeout to fail fast on stalled API sockets."""
+    total = max(1.0, float(timeout_seconds))
+    return httpx.Timeout(
+        timeout=total,
+        connect=min(5.0, total),
+        read=total,
+        write=min(10.0, total),
+        pool=min(5.0, total),
+    )
 
 
 _QUERY_SECRET_RE = re.compile(
@@ -238,6 +275,7 @@ class LLMResponse(BaseModel):
     output_tokens: Optional[int] = None
     thoughts_tokens: Optional[int] = None
     total_tokens: Optional[int] = None
+    finish_reason: Optional[str] = None
     degraded_models: List[str] = Field(default_factory=list)
 
 
@@ -246,6 +284,11 @@ class LLMProvider(ABC):
 
     provider_name: str
     model_name: str
+
+    @property
+    def model_chain(self) -> Tuple[str, ...]:
+        """Ordered tuple of configured model IDs (primary followed by fallbacks)."""
+        return (self.model_name,)
 
     @abstractmethod
     def generate_signal(
@@ -322,9 +365,10 @@ class GeminiLLMProvider(LLMProvider):
         api_key: Optional[str],
         model_name: str = "gemini-2.5-flash",
         fallback_models: Sequence[str] = (),
-        timeout_seconds: float = 25.0,
-        max_output_tokens: int = 1024,
+        timeout_seconds: float = 18.0,
+        max_output_tokens: int = 2048,
         thinking_budget: Optional[int] = None,
+        thinking_level: Optional[str] = None,
         retry_delays: Optional[Sequence[float]] = None,
         max_retries: int = 3,
         retry_jitter_max_seconds: float = 1.5,
@@ -344,6 +388,7 @@ class GeminiLLMProvider(LLMProvider):
         self._timeout_seconds = timeout_seconds
         self._max_output_tokens = max_output_tokens
         self._thinking_budget = thinking_budget
+        self._thinking_level = thinking_level.strip().lower() if thinking_level else None
         self._retry_delays = _resolve_retry_delays(max_retries, retry_delays)
         self._retry_jitter_max_seconds = max(0.0, float(retry_jitter_max_seconds))
         self._retry_max_delay_seconds = max(1.0, float(retry_max_delay_seconds))
@@ -351,14 +396,33 @@ class GeminiLLMProvider(LLMProvider):
         self._jitter_fn = jitter_fn
         self._transport = transport
 
-    def _build_generation_config(self) -> Dict[str, Any]:
+    @property
+    def model_chain(self) -> Tuple[str, ...]:
+        return tuple(self._model_chain)
+
+    def _build_generation_config(
+        self, candidate_model: Optional[str] = None
+    ) -> Dict[str, Any]:
+        target_model = _normalize_gemini_model_name(candidate_model or self.model_name)
+        is_gemini_3_or_4 = target_model.startswith(("gemini-3", "gemini-4"))
+        effective_max_tokens = (
+            max(2048, self._max_output_tokens)
+            if is_gemini_3_or_4
+            else self._max_output_tokens
+        )
         config: Dict[str, Any] = {
             "temperature": 0.1,
             "responseMimeType": "application/json",
-            "maxOutputTokens": self._max_output_tokens,
+            "responseSchema": AGENT_SIGNAL_GEMINI_RESPONSE_SCHEMA,
+            "maxOutputTokens": effective_max_tokens,
         }
         if self._thinking_budget is not None:
             config["thinkingConfig"] = {"thinkingBudget": self._thinking_budget}
+        elif self._thinking_level is not None:
+            config["thinkingConfig"] = {"thinkingLevel": self._thinking_level}
+        elif is_gemini_3_or_4:
+            # Cap dynamic thinking on Gemini 3/4 so internal thoughts never exhaust output tokens.
+            config["thinkingConfig"] = {"thinkingLevel": "low"}
         return config
 
     @staticmethod
@@ -404,21 +468,23 @@ class GeminiLLMProvider(LLMProvider):
                 active_chain,
             )
 
-        body = {
-            "systemInstruction": {"parts": [{"text": system_prompt}]},
-            "contents": [
-                {
-                    "role": "user",
-                    "parts": [{"text": json.dumps(context_payload, default=str)}],
-                }
-            ],
-            "generationConfig": self._build_generation_config(),
-        }
+        base_contents = [
+            {
+                "role": "user",
+                "parts": [{"text": json.dumps(context_payload, default=str)}],
+            }
+        ]
+        http_timeout = _build_http_timeout(self._timeout_seconds)
         start = time.monotonic()
         last_error: Optional[LLMProviderError] = None
         newly_degraded: List[str] = []
 
         for candidate_model in active_chain:
+            body = {
+                "systemInstruction": {"parts": [{"text": system_prompt}]},
+                "contents": base_contents,
+                "generationConfig": self._build_generation_config(candidate_model),
+            }
             url = (
                 "https://generativelanguage.googleapis.com/v1beta/models/"
                 f"{candidate_model}:generateContent"
@@ -428,7 +494,7 @@ class GeminiLLMProvider(LLMProvider):
                 attempt_start = time.monotonic()
                 try:
                     with httpx.Client(
-                        timeout=self._timeout_seconds, transport=self._transport
+                        timeout=http_timeout, transport=self._transport
                     ) as client:
                         resp = client.post(
                             url,
@@ -438,19 +504,38 @@ class GeminiLLMProvider(LLMProvider):
                         resp.raise_for_status()
                         data = resp.json()
 
-                    parts = data["candidates"][0]["content"]["parts"]
+                    candidates = data.get("candidates")
+                    first_candidate = (
+                        candidates[0]
+                        if isinstance(candidates, list)
+                        and candidates
+                        and isinstance(candidates[0], dict)
+                        else {}
+                    )
+                    raw_finish_reason = first_candidate.get("finishReason")
+                    finish_reason = (
+                        str(raw_finish_reason) if raw_finish_reason is not None else None
+                    )
+                    content = first_candidate.get("content")
+                    parts = content.get("parts") if isinstance(content, dict) else []
+                    parts_list = parts if isinstance(parts, list) else []
                     non_thought_texts = [
                         str(part["text"])
-                        for part in parts
+                        for part in parts_list
                         if isinstance(part, dict)
                         and not part.get("thought")
                         and "text" in part
                     ]
-                    raw_text = (
-                        non_thought_texts[-1]
-                        if non_thought_texts
-                        else str(parts[0]["text"])
-                    )
+                    if non_thought_texts:
+                        raw_text = non_thought_texts[-1]
+                    elif (
+                        parts_list
+                        and isinstance(parts_list[0], dict)
+                        and "text" in parts_list[0]
+                    ):
+                        raw_text = str(parts_list[0]["text"])
+                    else:
+                        raw_text = ""
                     usage = data.get("usageMetadata")
                     usage_dict = usage if isinstance(usage, dict) else {}
                     attempt_latency_ms = max(
@@ -458,12 +543,13 @@ class GeminiLLMProvider(LLMProvider):
                     )
                     latency_ms = max(0, int((time.monotonic() - start) * 1000))
                     logger.info(
-                        "Gemini call succeeded: symbol=%s model=%s attempt=%d/%d latency_ms=%d",
+                        "Gemini call succeeded: symbol=%s model=%s attempt=%d/%d latency_ms=%d finish_reason=%s",
                         symbol,
                         candidate_model,
                         attempt + 1,
                         max_attempts,
                         attempt_latency_ms,
+                        finish_reason or "UNKNOWN",
                     )
                     return LLMResponse(
                         raw_text=raw_text,
@@ -474,6 +560,7 @@ class GeminiLLMProvider(LLMProvider):
                         output_tokens=_opt_int(usage_dict.get("candidatesTokenCount")),
                         thoughts_tokens=_opt_int(usage_dict.get("thoughtsTokenCount")),
                         total_tokens=_opt_int(usage_dict.get("totalTokenCount")),
+                        finish_reason=finish_reason,
                         degraded_models=newly_degraded,
                     )
                 except Exception as exc:
@@ -586,6 +673,10 @@ class OpenAICompatibleLLMProvider(LLMProvider):
         self._jitter_fn = jitter_fn
         self._transport = transport
 
+    @property
+    def model_chain(self) -> Tuple[str, ...]:
+        return tuple(self._model_chain)
+
     def generate_signal_with_skips(
         self,
         system_prompt: str,
@@ -615,6 +706,7 @@ class OpenAICompatibleLLMProvider(LLMProvider):
             active_chain = [self._model_chain[-1]]
 
         url = f"{self._base_url}/chat/completions"
+        http_timeout = _build_http_timeout(self._timeout_seconds)
         start = time.monotonic()
         last_error: Optional[LLMProviderError] = None
         newly_degraded: List[str] = []
@@ -634,7 +726,7 @@ class OpenAICompatibleLLMProvider(LLMProvider):
                 attempt_start = time.monotonic()
                 try:
                     with httpx.Client(
-                        timeout=self._timeout_seconds, transport=self._transport
+                        timeout=http_timeout, transport=self._transport
                     ) as client:
                         resp = client.post(
                             url,
@@ -644,12 +736,16 @@ class OpenAICompatibleLLMProvider(LLMProvider):
                         resp.raise_for_status()
                         data = resp.json()
                     raw_text = data["choices"][0]["message"]["content"]
+                    finish_reason = data["choices"][0].get("finish_reason")
                     latency_ms = max(0, int((time.monotonic() - start) * 1000))
                     return LLMResponse(
                         raw_text=str(raw_text),
                         provider=self.provider_name,
                         model_name=candidate_model,
                         latency_ms=latency_ms,
+                        finish_reason=(
+                            str(finish_reason) if finish_reason is not None else None
+                        ),
                         degraded_models=newly_degraded,
                     )
                 except Exception as exc:
@@ -729,6 +825,7 @@ def build_llm_provider(settings: Settings) -> LLMProvider:
             timeout_seconds=settings.llm_timeout_seconds,
             max_output_tokens=settings.llm_max_output_tokens,
             thinking_budget=settings.llm_thinking_budget,
+            thinking_level=settings.llm_thinking_level,
             max_retries=settings.llm_max_retries,
             retry_jitter_max_seconds=settings.llm_retry_jitter_max_seconds,
             retry_max_delay_seconds=settings.llm_retry_max_delay_seconds,

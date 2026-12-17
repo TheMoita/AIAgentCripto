@@ -1,6 +1,7 @@
 """Agent runner orchestrating context building, strict JSON validation, and audit logging."""
 
 import json
+import logging
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Collection, Dict, FrozenSet, Optional, Set
@@ -19,6 +20,8 @@ from app.execution.base import ExecutionResult, OpenPositionView
 from app.execution.paper_broker import PaperBroker
 from app.market_data import IndicatorSnapshot, MarketDataProvider, TickerQuote
 from app.services.trading_service import submit_paper_signal
+
+logger = logging.getLogger("uvicorn.error")
 
 
 def _utcnow() -> datetime:
@@ -257,64 +260,127 @@ class TradingAgentRunner:
         active_degraded = (
             degraded_models if degraded_models is not None else self._degraded_models
         )
+        validation_failed_models: Set[str] = set()
+        retried_validation_models: Set[str] = set()
+        model_chain = self._llm.model_chain or (self._llm.model_name,)
+        max_validation_rounds = max(2, len(model_chain) * 2)
         start = time.monotonic()
-        try:
-            llm_response = self._llm.generate_signal_with_skips(
-                SYSTEM_PROMPT,
-                input_context,
-                skip_models=active_degraded,
-            )
-            if llm_response.degraded_models:
-                active_degraded.update(llm_response.degraded_models)
-        except LLMProviderError as exc:
-            if exc.degraded_models:
-                active_degraded.update(exc.degraded_models)
-            latency_ms = max(0, int((time.monotonic() - start) * 1000))
-            failed_model = exc.model_name or self._llm.model_name
-            run_row = AgentRunRow(
-                symbol=symbol,
-                timeframe=timeframe,
-                provider=self._llm.provider_name,
-                model_name=failed_model,
-                status="PROVIDER_ERROR",
-                latency_ms=latency_ms,
-                input_context_json=input_context,
-                raw_output_text=None,
-                error_message=str(exc),
-                signal_id=None,
-                created_at=eval_now,
-            )
-            session.add(run_row)
-            session.flush()
-            return AgentRunOutcome(
-                agent_run_id=run_row.id,
-                symbol=symbol,
-                timeframe=timeframe,
-                provider=run_row.provider,
-                model_name=run_row.model_name,
-                status=run_row.status,
-                latency_ms=run_row.latency_ms,
-                error_message=run_row.error_message,
-                error_status_code=exc.status_code,
-            )
 
-        try:
-            parsed_output = parse_agent_output_json(
-                llm_response.raw_text,
-                expected_symbol=symbol,
-                expected_timeframe=timeframe,
+        llm_response = None
+        parsed_output = None
+        last_validation_error: Optional[Exception] = None
+
+        for _ in range(max_validation_rounds):
+            attempt_skip_models = set(active_degraded) | validation_failed_models
+            try:
+                llm_response = self._llm.generate_signal_with_skips(
+                    SYSTEM_PROMPT,
+                    input_context,
+                    skip_models=attempt_skip_models,
+                )
+                if llm_response.degraded_models:
+                    active_degraded.update(llm_response.degraded_models)
+            except LLMProviderError as exc:
+                if exc.degraded_models:
+                    active_degraded.update(exc.degraded_models)
+                latency_ms = max(0, int((time.monotonic() - start) * 1000))
+                failed_model = exc.model_name or self._llm.model_name
+                run_row = AgentRunRow(
+                    symbol=symbol,
+                    timeframe=timeframe,
+                    provider=self._llm.provider_name,
+                    model_name=failed_model,
+                    status="PROVIDER_ERROR",
+                    latency_ms=latency_ms,
+                    input_context_json=input_context,
+                    raw_output_text=None,
+                    error_message=str(exc),
+                    signal_id=None,
+                    created_at=eval_now,
+                )
+                session.add(run_row)
+                session.flush()
+                return AgentRunOutcome(
+                    agent_run_id=run_row.id,
+                    symbol=symbol,
+                    timeframe=timeframe,
+                    provider=run_row.provider,
+                    model_name=run_row.model_name,
+                    status=run_row.status,
+                    latency_ms=run_row.latency_ms,
+                    error_message=run_row.error_message,
+                    error_status_code=exc.status_code,
+                )
+
+            try:
+                parsed_output = parse_agent_output_json(
+                    llm_response.raw_text,
+                    expected_symbol=symbol,
+                    expected_timeframe=timeframe,
+                )
+                break
+            except (json.JSONDecodeError, ValidationError, ValueError) as exc:
+                last_validation_error = exc
+                raw_excerpt = (llm_response.raw_text or "")[:300].replace("\n", " ")
+                finish_label = llm_response.finish_reason or "UNKNOWN"
+                logger.warning(
+                    "Agent JSON validation failed: symbol=%s model=%s finish_reason=%s error=%s raw_excerpt=%r",
+                    symbol,
+                    llm_response.model_name,
+                    finish_label,
+                    exc,
+                    raw_excerpt,
+                )
+
+                used_model = llm_response.model_name
+                if used_model not in retried_validation_models:
+                    retried_validation_models.add(used_model)
+                    logger.warning(
+                        "Retrying symbol=%s once on model=%s after VALIDATION_ERROR (finish_reason=%s)",
+                        symbol,
+                        used_model,
+                        finish_label,
+                    )
+                    if self._llm.provider_name != "mock":
+                        self._sleep_fn(1.0)
+                    continue
+
+                validation_failed_models.add(used_model)
+                remaining_models = [
+                    m
+                    for m in model_chain
+                    if m not in active_degraded and m not in validation_failed_models
+                ]
+                if remaining_models:
+                    logger.warning(
+                        "Failing over after persistent VALIDATION_ERROR: symbol=%s failed_model=%s next_model=%s",
+                        symbol,
+                        used_model,
+                        remaining_models[0],
+                    )
+                    continue
+                break
+
+        assert llm_response is not None
+        if parsed_output is None:
+            assert last_validation_error is not None
+            err_msg = str(last_validation_error)
+            if llm_response.finish_reason:
+                err_msg = f"{err_msg} [finish_reason={llm_response.finish_reason}]"
+            total_latency_ms = max(
+                llm_response.latency_ms,
+                int((time.monotonic() - start) * 1000),
             )
-        except (json.JSONDecodeError, ValidationError, ValueError) as exc:
             run_row = AgentRunRow(
                 symbol=symbol,
                 timeframe=timeframe,
                 provider=llm_response.provider,
                 model_name=llm_response.model_name,
                 status="VALIDATION_ERROR",
-                latency_ms=llm_response.latency_ms,
+                latency_ms=total_latency_ms,
                 input_context_json=input_context,
                 raw_output_text=llm_response.raw_text,
-                error_message=str(exc),
+                error_message=err_msg,
                 prompt_tokens=llm_response.prompt_tokens,
                 output_tokens=llm_response.output_tokens,
                 thoughts_tokens=llm_response.thoughts_tokens,
