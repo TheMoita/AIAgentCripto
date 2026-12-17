@@ -1,6 +1,7 @@
 """Deterministic hybrid dynamic Spot USDT scanner (zero LLM calls)."""
 
 import logging
+import threading
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -190,6 +191,19 @@ class DynamicMarketScanner:
     ) -> None:
         self._market_data = market_data
         self._top_liquid_limit = top_liquid_limit
+        self._cache_lock = threading.Lock()
+        self._cached_candidates: List[str] = []
+
+    def get_cached_candidates(self) -> List[str]:
+        """Return a snapshot of the latest cached dynamic scanner candidates."""
+        with self._cache_lock:
+            return list(self._cached_candidates)
+
+    def set_cached_candidates(self, symbols: Iterable[str]) -> None:
+        """Update cached scanner candidates safely without running an exchange scan."""
+        normalized = self._dedupe(symbols)
+        with self._cache_lock:
+            self._cached_candidates = normalized
 
     @staticmethod
     def _dedupe(symbols: Iterable[str]) -> List[str]:
@@ -276,6 +290,7 @@ class DynamicMarketScanner:
                 key=lambda item: (-item.score, -item.quote_volume_usdt, item.symbol)
             )
             chosen = [item.symbol for item in scored[:max_candidates]]
+            self.set_cached_candidates(chosen)
             final_symbols = self._dedupe([*chosen, *open_syms])
             logger.info(
                 "DynamicMarketScanner selected %d candidates (%s) + open=%s -> final=%s",

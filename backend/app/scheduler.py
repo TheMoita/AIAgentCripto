@@ -21,7 +21,10 @@ from app.market_data import MarketDataProvider, TickerQuote, compute_indicators
 from app.models import _normalize_symbol
 from app.services.hybrid_trigger import HybridTriggerDetector, HybridTriggerEvent
 from app.services.telegram_notifier import TelegramNotifier, notify_execution_result
-from app.services.trading_service import expire_stale_signals
+from app.services.trading_service import (
+    expire_stale_signals,
+    get_last_stop_loss_timestamps,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -247,10 +250,18 @@ class TradingScheduler:
                             )
                         ).all()
                     }
-                    all_syms = sorted(whitelist_syms | open_pos_syms)
+                    if bot_config.universe_mode == "DYNAMIC_SCANNER":
+                        cached_candidates = {
+                            _normalize_symbol(sym)
+                            for sym in self._scanner.get_cached_candidates()
+                        }
+                        base_universe = cached_candidates if cached_candidates else whitelist_syms
+                    else:
+                        base_universe = whitelist_syms
+                    all_syms = sorted(base_universe | open_pos_syms)
                     tickers = self._market_data.fetch_tickers_for_symbols(
                         all_syms,
-                        allow_dynamic_symbols=(open_pos_syms - whitelist_syms),
+                        allow_dynamic_symbols=(set(all_syms) - whitelist_syms),
                     )
 
                 report = self._broker.evaluate_open_positions(
@@ -275,6 +286,16 @@ class TradingScheduler:
                             ),
                         )
 
+                current_open_pos_syms = {
+                    _normalize_symbol(sym)
+                    for sym in session.scalars(
+                        select(PaperPositionRow.symbol).where(
+                            PaperPositionRow.status == "OPEN"
+                        )
+                    ).all()
+                }
+                last_sl_timestamps = get_last_stop_loss_timestamps(session)
+
                 hybrid_events = self._hybrid_trigger.evaluate_tickers(
                     tickers,
                     now=eval_now,
@@ -284,6 +305,9 @@ class TradingScheduler:
                     ),
                     last_cycle_at=self._last_regular_cycle_at,
                     next_cycle_at=self._next_regular_cycle_at,
+                    open_position_symbols=current_open_pos_syms,
+                    last_stop_loss_timestamps=last_sl_timestamps,
+                    sl_cooldown_hours=int(bot_config.sl_cooldown_hours),
                 )
                 for event in hybrid_events:
                     self._dispatch_hybrid_event(event)

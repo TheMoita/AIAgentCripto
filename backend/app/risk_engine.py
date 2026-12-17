@@ -2,7 +2,7 @@
 
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from typing import List, Optional
+from typing import List, Mapping, Optional
 
 from app.models import (
     PortfolioState,
@@ -10,8 +10,45 @@ from app.models import (
     RiskDecision,
     RiskViolationCode,
     TradeSignal,
+    _normalize_symbol,
     parse_ai_signal_json,
 )
+
+
+def _ensure_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def compute_sl_cooldown_remaining(
+    symbol: str,
+    last_stop_loss_timestamps: Mapping[str, datetime],
+    sl_cooldown_hours: int,
+    now: datetime,
+) -> Optional[timedelta]:
+    """Return remaining STOP_LOSS cooldown duration for a symbol, or None if inactive/expired."""
+    if sl_cooldown_hours <= 0 or not last_stop_loss_timestamps:
+        return None
+    norm_symbol = _normalize_symbol(symbol)
+    last_sl_ts = last_stop_loss_timestamps.get(norm_symbol)
+    if last_sl_ts is None:
+        last_sl_ts = last_stop_loss_timestamps.get(symbol)
+    if last_sl_ts is None:
+        for key, ts in last_stop_loss_timestamps.items():
+            if _normalize_symbol(key) == norm_symbol:
+                last_sl_ts = ts
+                break
+    if last_sl_ts is None:
+        return None
+
+    eval_now = _ensure_utc(now)
+    sl_ts_utc = _ensure_utc(last_sl_ts)
+    sl_cooldown = timedelta(hours=sl_cooldown_hours)
+    sl_elapsed = eval_now - sl_ts_utc
+    if sl_elapsed < sl_cooldown:
+        return sl_cooldown - sl_elapsed
+    return None
 
 
 class RiskEngine:
@@ -155,24 +192,21 @@ class RiskEngine:
                         ),
                     )
 
-            if (
-                self.config.sl_cooldown_hours > 0
-                and signal.symbol in portfolio.last_stop_loss_timestamps
-            ):
-                last_sl_ts = portfolio.last_stop_loss_timestamps[signal.symbol]
-                sl_cooldown = timedelta(hours=self.config.sl_cooldown_hours)
-                sl_elapsed = eval_now - last_sl_ts
-                if sl_elapsed < sl_cooldown:
-                    remaining_hours = (
-                        int((sl_cooldown - sl_elapsed).total_seconds() // 3600) + 1
-                    )
-                    reject(
-                        RiskViolationCode.STOP_LOSS_COOLDOWN_ACTIVE,
-                        (
-                            f"STOP_LOSS cooldown active for '{signal.symbol}': "
-                            f"~{remaining_hours}h remaining of {self.config.sl_cooldown_hours}h after recent stop-loss."
-                        ),
-                    )
+            sl_remaining = compute_sl_cooldown_remaining(
+                symbol=signal.symbol,
+                last_stop_loss_timestamps=portfolio.last_stop_loss_timestamps,
+                sl_cooldown_hours=self.config.sl_cooldown_hours,
+                now=eval_now,
+            )
+            if sl_remaining is not None:
+                remaining_hours = int(sl_remaining.total_seconds() // 3600) + 1
+                reject(
+                    RiskViolationCode.STOP_LOSS_COOLDOWN_ACTIVE,
+                    (
+                        f"STOP_LOSS cooldown active for '{signal.symbol}': "
+                        f"~{remaining_hours}h remaining of {self.config.sl_cooldown_hours}h after recent stop-loss."
+                    ),
+                )
 
             requested_notional: Optional[Decimal] = None
 

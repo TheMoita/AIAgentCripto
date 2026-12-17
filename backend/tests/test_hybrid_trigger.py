@@ -20,6 +20,7 @@ from app.config import Settings, load_settings
 from app.db.models import AgentRunRow, BotConfigRow, PaperPositionRow
 from app.db.session import create_db_engine, create_session_factory, ensure_bot_config
 from app.execution.paper_broker import PaperBroker
+from app.market.scanner import DynamicMarketScanner
 from app.market_data import MarketDataProvider, TickerQuote
 from app.scheduler import TradingScheduler
 from app.services.hybrid_trigger import HybridTriggerDetector
@@ -544,5 +545,336 @@ def test_scheduler_hybrid_buy_includes_discreet_telegram_note(
         ).all()
         assert len(positions) == 1
         assert positions[0].symbol == "SOL/USDT"
+
+    engine.dispose()
+
+
+def test_hybrid_sl_cooldown_suppresses_entry_until_expiry_without_burning_quota(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    db_url = _setup_db(tmp_path, "hybrid_sl_cooldown.db", monkeypatch)
+    hybrid_logger = logging.getLogger("app.services.hybrid_trigger")
+    hybrid_logger.disabled = False
+    hybrid_logger.setLevel(logging.INFO)
+    hybrid_logger.addHandler(caplog.handler)
+    settings = _make_settings(db_url)
+    engine = create_db_engine(db_url)
+    session_factory = create_session_factory(engine)
+
+    t0 = datetime(2026, 6, 1, 10, 0, tzinfo=timezone.utc)
+    sl_closed_at = t0 - timedelta(hours=2)
+
+    with session_factory() as session:
+        cfg = ensure_bot_config(session, settings)
+        cfg.execution_mode = "AUTONOMOUS"
+        cfg.sl_cooldown_hours = 8
+        session.add(
+            PaperPositionRow(
+                symbol="SOL/USDT",
+                status="CLOSED",
+                quantity=Decimal("1.0"),
+                entry_price=Decimal("155.0"),
+                cost_basis_quote=Decimal("155.0"),
+                close_reason="STOP_LOSS",
+                exit_price=Decimal("148.0"),
+                realized_pnl_quote=Decimal("-7.0"),
+                opened_at=sl_closed_at - timedelta(hours=3),
+                closed_at=sl_closed_at,
+            )
+        )
+        session.commit()
+
+    exchange = _BatchFakeExchange()
+    market_data = MarketDataProvider(
+        whitelist_symbols=["BTC/USDT", "ETH/USDT", "SOL/USDT"],
+        exchange_client=exchange,
+    )
+    provider = _StaticActionProvider(action="HOLD")
+    detector = HybridTriggerDetector(
+        price_change_pct=3.0,
+        window_minutes=60,
+        cooldown_minutes=120,
+        skip_near_cycle_minutes=0,
+        max_triggers_per_day=8,
+    )
+    broker = PaperBroker(session_factory, settings)
+    scheduler = TradingScheduler(
+        settings=settings,
+        session_factory=session_factory,
+        broker=broker,
+        market_data=market_data,
+        agent_runner=TradingAgentRunner(
+            settings=settings, broker=broker, llm_provider=provider
+        ),
+        hybrid_trigger=detector,
+    )
+
+    # Warm sliding window, then +4% spike while SL cooldown still has ~6h left
+    scheduler.run_monitor_cycle(
+        tickers_override={"SOL/USDT": _quote("SOL/USDT", "150")},
+        now=t0,
+    )
+    scheduler.run_monitor_cycle(
+        tickers_override={"SOL/USDT": _quote("SOL/USDT", "156")},
+        now=t0 + timedelta(minutes=10),
+    )
+    time.sleep(0.05)
+
+    assert "suppressed: sl_cooldown" in caplog.text
+    assert provider.called_symbols == []
+    assert detector.get_daily_count(t0 + timedelta(minutes=10)) == 0
+
+    # After 8h SL cooldown expires (sl_closed_at + 8h + 5m), even within 120m from the
+    # suppressed spike, HYBRID_COOLDOWN_MINUTES was never started -> symbol triggers cleanly!
+    after_expiry = sl_closed_at + timedelta(hours=8, minutes=5)
+    scheduler.run_monitor_cycle(
+        tickers_override={"SOL/USDT": _quote("SOL/USDT", "150")},
+        now=after_expiry - timedelta(minutes=10),
+    )
+    scheduler.run_monitor_cycle(
+        tickers_override={"SOL/USDT": _quote("SOL/USDT", "156")},
+        now=after_expiry,
+    )
+
+    deadline = time.monotonic() + 3.0
+    while (scheduler.is_analysis_running or not provider.called_symbols) and time.monotonic() < deadline:
+        time.sleep(0.02)
+
+    assert provider.called_symbols == ["SOL/USDT"]
+    assert detector.get_daily_count(after_expiry) == 1
+    hybrid_logger.removeHandler(caplog.handler)
+    engine.dispose()
+
+
+def test_hybrid_open_position_not_blocked_by_sl_cooldown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_url = _setup_db(tmp_path, "hybrid_open_pos_sl.db", monkeypatch)
+    settings = _make_settings(db_url)
+    engine = create_db_engine(db_url)
+    session_factory = create_session_factory(engine)
+
+    t0 = datetime(2026, 6, 1, 10, 0, tzinfo=timezone.utc)
+    with session_factory() as session:
+        cfg = ensure_bot_config(session, settings)
+        cfg.execution_mode = "AUTONOMOUS"
+        cfg.sl_cooldown_hours = 8
+        # Earlier SL close on SOL/USDT 1h ago
+        session.add(
+            PaperPositionRow(
+                symbol="SOL/USDT",
+                status="CLOSED",
+                quantity=Decimal("1.0"),
+                entry_price=Decimal("155.0"),
+                cost_basis_quote=Decimal("155.0"),
+                close_reason="STOP_LOSS",
+                exit_price=Decimal("148.0"),
+                realized_pnl_quote=Decimal("-7.0"),
+                opened_at=t0 - timedelta(hours=4),
+                closed_at=t0 - timedelta(hours=1),
+            )
+        )
+        # Currently OPEN position on SOL/USDT (e.g., open position management needed)
+        session.add(
+            PaperPositionRow(
+                symbol="SOL/USDT",
+                status="OPEN",
+                quantity=Decimal("1.0"),
+                entry_price=Decimal("150.0"),
+                cost_basis_quote=Decimal("150.0"),
+                stop_loss_price=Decimal("140.0"),
+                take_profit_price=Decimal("175.0"),
+                opened_at=t0 - timedelta(minutes=30),
+            )
+        )
+        session.commit()
+
+    exchange = _BatchFakeExchange()
+    market_data = MarketDataProvider(
+        whitelist_symbols=["BTC/USDT", "ETH/USDT", "SOL/USDT"],
+        exchange_client=exchange,
+    )
+    provider = _StaticActionProvider(action="HOLD")
+    broker = PaperBroker(session_factory, settings)
+    scheduler = TradingScheduler(
+        settings=settings,
+        session_factory=session_factory,
+        broker=broker,
+        market_data=market_data,
+        agent_runner=TradingAgentRunner(
+            settings=settings, broker=broker, llm_provider=provider
+        ),
+    )
+
+    scheduler.run_monitor_cycle(
+        tickers_override={"SOL/USDT": _quote("SOL/USDT", "150")},
+        now=t0,
+    )
+    scheduler.run_monitor_cycle(
+        tickers_override={"SOL/USDT": _quote("SOL/USDT", "156")},
+        now=t0 + timedelta(minutes=5),
+    )
+
+    deadline = time.monotonic() + 3.0
+    while (scheduler.is_analysis_running or not provider.called_symbols) and time.monotonic() < deadline:
+        time.sleep(0.02)
+
+    assert provider.called_symbols == ["SOL/USDT"]
+    engine.dispose()
+
+
+class _ScannerCacheFakeExchange:
+    def __init__(self, prices: Dict[str, float]) -> None:
+        self.prices = prices
+        self.batch_calls: int = 0
+        self.ohlcv_calls: List[str] = []
+
+    def fetch_tickers(self, symbols: Optional[List[str]] = None) -> Dict[str, Any]:
+        self.batch_calls += 1
+        keys = symbols if symbols is not None else list(self.prices.keys())
+        out: Dict[str, Any] = {}
+        for sym in keys:
+            price = self.prices[sym]
+            out[sym] = {
+                "bid": price,
+                "ask": price,
+                "last": price,
+                "quoteVolume": 80_000_000.0,
+                "timestamp": 1700000000000,
+                "active": True,
+            }
+        return out
+
+    def fetch_ticker(self, symbol: str) -> Dict[str, Any]:
+        price = self.prices[symbol]
+        return {"bid": price, "ask": price, "last": price, "timestamp": 1700000000000}
+
+    def fetch_ohlcv(self, symbol: str, timeframe: str = "4h", limit: int = 100) -> List[List[Any]]:
+        self.ohlcv_calls.append(symbol)
+        base = self.prices.get(symbol, 100.0)
+        candles = []
+        base_ts = 1700000000000
+        for idx in range(limit):
+            close = base * (1.0 + idx * 0.001)
+            candles.append(
+                [
+                    base_ts + idx * 14400000,
+                    close * 0.995,
+                    close * 1.01,
+                    close * 0.99,
+                    close,
+                    1000.0,
+                ]
+            )
+        return candles
+
+
+def test_dynamic_scanner_cache_no_full_rescan_in_monitor_and_one_trigger_per_tick_priority(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_url = _setup_db(tmp_path, "hybrid_scanner_cache.db", monkeypatch)
+    settings = _make_settings(db_url)
+    engine = create_db_engine(db_url)
+    session_factory = create_session_factory(engine)
+
+    t0 = datetime(2026, 6, 1, 10, 0, tzinfo=timezone.utc)
+    with session_factory() as session:
+        cfg = ensure_bot_config(session, settings)
+        cfg.execution_mode = "AUTONOMOUS"
+        cfg.universe_mode = "DYNAMIC_SCANNER"
+        cfg.scanner_max_candidates = 3
+        cfg.sl_cooldown_hours = 8
+        # XRP/USDT is a dynamic pair with an OPEN position
+        session.add(
+            PaperPositionRow(
+                symbol="XRP/USDT",
+                status="OPEN",
+                quantity=Decimal("100"),
+                entry_price=Decimal("2.0"),
+                cost_basis_quote=Decimal("200.0"),
+                stop_loss_price=Decimal("1.5"),
+                take_profit_price=Decimal("3.0"),
+                opened_at=t0 - timedelta(hours=1),
+            )
+        )
+        session.commit()
+
+    prices = {
+        "BTC/USDT": 50000.0,
+        "DOGE/USDT": 0.20,
+        "AVAX/USDT": 30.0,
+        "XRP/USDT": 2.00,
+    }
+    exchange = _ScannerCacheFakeExchange(prices=prices)
+    market_data = MarketDataProvider(
+        whitelist_symbols=["BTC/USDT"],
+        exchange_client=exchange,
+    )
+    scanner = DynamicMarketScanner(market_data=market_data)
+
+    # Populate scanner cache once (simulating initial/4h scan)
+    with session_factory() as session:
+        cfg = ensure_bot_config(session, settings)
+        selection = scanner.select_universe(
+            bot_config=cfg, open_position_symbols=["XRP/USDT"], timeframe="4h"
+        )
+    assert set(selection.symbols) >= {"DOGE/USDT", "AVAX/USDT", "XRP/USDT"}
+    ohlcv_calls_before_monitor = len(exchange.ohlcv_calls)
+    batch_calls_before_monitor = exchange.batch_calls
+
+    dispatched: List[str] = []
+    detector = HybridTriggerDetector(
+        price_change_pct=3.0,
+        window_minutes=60,
+        cooldown_minutes=120,
+        skip_near_cycle_minutes=0,
+        max_triggers_per_day=8,
+    )
+    broker = PaperBroker(session_factory, settings)
+    scheduler = TradingScheduler(
+        settings=settings,
+        session_factory=session_factory,
+        broker=broker,
+        market_data=market_data,
+        agent_runner=TradingAgentRunner(
+            settings=settings,
+            broker=broker,
+            llm_provider=_StaticActionProvider(action="HOLD"),
+        ),
+        scanner=scanner,
+        hybrid_trigger=detector,
+        hybrid_dispatcher=lambda event: dispatched.append(f"{event.symbol}:{event.pct_change}"),
+    )
+
+    # Tick 1 (no tickers_override): fetches cached scanner + open positions in 1 batch call, ZERO OHLCV rescans
+    scheduler.run_monitor_cycle(now=t0)
+    assert exchange.batch_calls == batch_calls_before_monitor + 1
+    assert len(exchange.ohlcv_calls) == ohlcv_calls_before_monitor
+
+    # Tick 2: broad rally — DOGE +6.0%, AVAX +4.5%, XRP (open position) +3.5%
+    prices["DOGE/USDT"] = 0.212
+    prices["AVAX/USDT"] = 31.35
+    prices["XRP/USDT"] = 2.07
+    scheduler.run_monitor_cycle(now=t0 + timedelta(minutes=5))
+
+    assert exchange.batch_calls == batch_calls_before_monitor + 2
+    assert len(exchange.ohlcv_calls) == ohlcv_calls_before_monitor
+    # Max 1 trigger per tick, prioritizing open-position symbol XRP/USDT over bigger % movers
+    assert len(dispatched) == 1
+    assert dispatched[0].startswith("XRP/USDT:")
+
+    # Without an open position breaching, largest |pct_change| wins (skipping SL-cooled symbol)
+    ev_next = detector.evaluate_tickers(
+        {
+            "DOGE/USDT": _quote("DOGE/USDT", "0.220"),  # +10% but in SL cooldown
+            "AVAX/USDT": _quote("AVAX/USDT", "32.10"),  # +7% eligible
+        },
+        now=t0 + timedelta(minutes=10),
+        open_position_symbols=(),
+        last_stop_loss_timestamps={"DOGE/USDT": t0},
+        sl_cooldown_hours=8,
+    )
+    assert len(ev_next) == 1
+    assert ev_next[0].symbol == "AVAX/USDT"
 
     engine.dispose()

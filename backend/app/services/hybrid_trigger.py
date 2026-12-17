@@ -6,9 +6,11 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import logging
 import threading
-from typing import Deque, Dict, List, Mapping, Optional, Tuple
+from typing import Collection, Deque, Dict, List, Mapping, Optional, Tuple
 
 from app.market_data import TickerQuote
+from app.models import _normalize_symbol
+from app.risk_engine import compute_sl_cooldown_remaining
 
 logger = logging.getLogger(__name__)
 
@@ -154,9 +156,14 @@ class HybridTriggerDetector:
         kill_switch_active: bool = False,
         last_cycle_at: Optional[datetime] = None,
         next_cycle_at: Optional[datetime] = None,
+        open_position_symbols: Collection[str] = (),
+        last_stop_loss_timestamps: Optional[Mapping[str, datetime]] = None,
+        sl_cooldown_hours: int = 0,
     ) -> List[HybridTriggerEvent]:
         """Update sliding windows and authorize at most one anomaly event if guardrails pass."""
         eval_now = _ensure_utc(now or datetime.now(timezone.utc))
+        open_pos_set = {_normalize_symbol(sym) for sym in open_position_symbols}
+        sl_map = last_stop_loss_timestamps or {}
         candidates: List[Tuple[Decimal, str, Decimal, Decimal]] = []
 
         with self._lock:
@@ -177,8 +184,14 @@ class HybridTriggerDetector:
             if not candidates:
                 return []
 
-            # Prioritize the largest move when multiple pairs breach threshold together.
-            candidates.sort(key=lambda item: abs(item[0]), reverse=True)
+            # Prioritize open positions first, then largest |pct_change| move, then symbol name.
+            candidates.sort(
+                key=lambda item: (
+                    0 if _normalize_symbol(item[1]) in open_pos_set else 1,
+                    -abs(item[0]),
+                    item[1],
+                )
+            )
 
             if not self._enabled:
                 logger.info(
@@ -224,6 +237,26 @@ class HybridTriggerDetector:
 
             cooldown_delta = timedelta(minutes=self._cooldown_minutes)
             for pct_change, symbol, ref_price, current_price in candidates:
+                has_open_position = _normalize_symbol(symbol) in open_pos_set
+                if not has_open_position:
+                    sl_remaining = compute_sl_cooldown_remaining(
+                        symbol=symbol,
+                        last_stop_loss_timestamps=sl_map,
+                        sl_cooldown_hours=sl_cooldown_hours,
+                        now=eval_now,
+                    )
+                    if sl_remaining is not None:
+                        remaining_min = int(max(0.0, sl_remaining.total_seconds() // 60))
+                        logger.info(
+                            "Hybrid trigger suppressed for %s (%+.2f%% in %sm): suppressed: sl_cooldown (%sm remaining of %sh)",
+                            symbol,
+                            float(pct_change),
+                            self._window_minutes,
+                            remaining_min,
+                            sl_cooldown_hours,
+                        )
+                        continue
+
                 last_sym_trigger = self._last_triggered_at.get(symbol)
                 if last_sym_trigger is not None and (eval_now - last_sym_trigger) < cooldown_delta:
                     remaining_min = int(
@@ -257,10 +290,19 @@ class HybridTriggerDetector:
                     triggered_at=eval_now,
                     reason=reason,
                 )
+                deferred = [item[1] for item in candidates if item[1] != symbol]
+                if deferred:
+                    logger.info(
+                        "Hybrid trigger capped at 1 per tick: deferred %s in favor of %s (open_pos=%s)",
+                        ", ".join(deferred),
+                        symbol,
+                        has_open_position,
+                    )
                 logger.info(
-                    "Hybrid trigger authorized for %s (%s, ref=%s, last=%s, daily=%s/%s)",
+                    "Hybrid trigger authorized for %s (%s, open_pos=%s, ref=%s, last=%s, daily=%s/%s)",
                     symbol,
                     reason,
+                    has_open_position,
                     ref_price,
                     current_price,
                     self._daily_count,

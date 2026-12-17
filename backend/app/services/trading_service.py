@@ -109,6 +109,50 @@ def bot_config_to_risk_config(row: BotConfigRow) -> RiskConfig:
     )
 
 
+def get_last_stop_loss_timestamps(session: Session) -> Dict[str, datetime]:
+    """Fetch latest UTC STOP_LOSS timestamp per normalized symbol from orders and closed positions."""
+    last_stop_loss_timestamps: Dict[str, datetime] = {}
+    sl_orders = session.execute(
+        select(
+            OrderRow.symbol,
+            func.max(func.coalesce(OrderRow.filled_at, OrderRow.created_at)),
+        )
+        .where(
+            OrderRow.status == "FILLED",
+            OrderRow.trigger_source == "STOP_LOSS",
+        )
+        .group_by(OrderRow.symbol)
+    ).all()
+    for symbol, ts in sl_orders:
+        if ts is not None:
+            norm = _normalize_symbol(symbol)
+            utc_ts = _ensure_utc(ts)
+            existing = last_stop_loss_timestamps.get(norm)
+            if existing is None or utc_ts > existing:
+                last_stop_loss_timestamps[norm] = utc_ts
+
+    sl_positions = session.execute(
+        select(
+            PaperPositionRow.symbol,
+            func.max(func.coalesce(PaperPositionRow.closed_at, PaperPositionRow.updated_at)),
+        )
+        .where(
+            PaperPositionRow.status == "CLOSED",
+            PaperPositionRow.close_reason == "STOP_LOSS",
+        )
+        .group_by(PaperPositionRow.symbol)
+    ).all()
+    for symbol, ts in sl_positions:
+        if ts is not None:
+            norm = _normalize_symbol(symbol)
+            utc_ts = _ensure_utc(ts)
+            existing = last_stop_loss_timestamps.get(norm)
+            if existing is None or utc_ts > existing:
+                last_stop_loss_timestamps[norm] = utc_ts
+
+    return last_stop_loss_timestamps
+
+
 def build_portfolio_state(
     session: Session,
     broker: PaperBroker,
@@ -138,39 +182,7 @@ def build_portfolio_state(
         if ts is not None:
             last_order_timestamps[symbol] = _ensure_utc(ts)
 
-    last_stop_loss_timestamps: Dict[str, datetime] = {}
-    sl_orders = session.execute(
-        select(
-            OrderRow.symbol,
-            func.max(func.coalesce(OrderRow.filled_at, OrderRow.created_at)),
-        )
-        .where(
-            OrderRow.status == "FILLED",
-            OrderRow.trigger_source == "STOP_LOSS",
-        )
-        .group_by(OrderRow.symbol)
-    ).all()
-    for symbol, ts in sl_orders:
-        if ts is not None:
-            last_stop_loss_timestamps[symbol] = _ensure_utc(ts)
-
-    sl_positions = session.execute(
-        select(
-            PaperPositionRow.symbol,
-            func.max(func.coalesce(PaperPositionRow.closed_at, PaperPositionRow.updated_at)),
-        )
-        .where(
-            PaperPositionRow.status == "CLOSED",
-            PaperPositionRow.close_reason == "STOP_LOSS",
-        )
-        .group_by(PaperPositionRow.symbol)
-    ).all()
-    for symbol, ts in sl_positions:
-        if ts is not None:
-            utc_ts = _ensure_utc(ts)
-            existing = last_stop_loss_timestamps.get(symbol)
-            if existing is None or utc_ts > existing:
-                last_stop_loss_timestamps[symbol] = utc_ts
+    last_stop_loss_timestamps = get_last_stop_loss_timestamps(session)
 
     return PortfolioState(
         total_equity_quote=balance.total_equity_quote,
