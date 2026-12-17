@@ -1,12 +1,15 @@
 """Market data provider (public ccxt Spot endpoints) and pure Decimal indicators."""
 
 from decimal import Decimal, ROUND_HALF_UP
-from typing import Any, FrozenSet, Iterable, List, Optional, Sequence
+import logging
+from typing import Any, Collection, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Set
 
 import ccxt
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.models import _normalize_symbol
+
+logger = logging.getLogger(__name__)
 
 _QUANT_8 = Decimal("0.00000001")
 
@@ -263,6 +266,22 @@ class MarketDataProvider:
             )
         return candles
 
+    def _parse_ticker_quote(
+        self, symbol: str, raw: Mapping[str, Any]
+    ) -> TickerQuote:
+        """Convert a raw ccxt ticker payload into a validated TickerQuote."""
+        last_raw = raw.get("last") or raw.get("close") or raw.get("bid") or raw.get("ask")
+        bid_raw = raw.get("bid") or last_raw
+        ask_raw = raw.get("ask") or last_raw
+        timestamp_raw = raw.get("timestamp")
+        return TickerQuote(
+            symbol=symbol,
+            bid=_to_decimal(bid_raw, "bid"),
+            ask=_to_decimal(ask_raw, "ask"),
+            last=_to_decimal(last_raw, "last"),
+            timestamp_ms=int(timestamp_raw) if timestamp_raw is not None else None,
+        )
+
     def fetch_ticker(
         self, symbol: str, allow_dynamic: bool = False
     ) -> TickerQuote:
@@ -272,14 +291,73 @@ class MarketDataProvider:
         )
         exchange = self._get_exchange()
         raw = exchange.fetch_ticker(normalized)
-        last_raw = raw.get("last") or raw.get("close") or raw.get("bid") or raw.get("ask")
-        bid_raw = raw.get("bid") or last_raw
-        ask_raw = raw.get("ask") or last_raw
-        timestamp_raw = raw.get("timestamp")
-        return TickerQuote(
-            symbol=normalized,
-            bid=_to_decimal(bid_raw, "bid"),
-            ask=_to_decimal(ask_raw, "ask"),
-            last=_to_decimal(last_raw, "last"),
-            timestamp_ms=int(timestamp_raw) if timestamp_raw is not None else None,
-        )
+        return self._parse_ticker_quote(normalized, raw)
+
+    def fetch_tickers_for_symbols(
+        self,
+        symbols: Collection[str],
+        allow_dynamic_symbols: Optional[Collection[str]] = None,
+    ) -> Dict[str, TickerQuote]:
+        """Fetch tickers for a symbol set via one lightweight batch call with per-symbol fallback."""
+        dynamic_set = {_normalize_symbol(item) for item in (allow_dynamic_symbols or ())}
+        normalized_symbols: List[str] = []
+        seen: Set[str] = set()
+        for sym in symbols:
+            norm = self._require_valid_spot_symbol(
+                sym, allow_dynamic=(_normalize_symbol(sym) in dynamic_set)
+            )
+            if norm not in seen:
+                seen.add(norm)
+                normalized_symbols.append(norm)
+
+        if not normalized_symbols:
+            return {}
+
+        results: Dict[str, TickerQuote] = {}
+        exchange = self._get_exchange()
+        raw_map: Any = None
+        if hasattr(exchange, "fetch_tickers"):
+            try:
+                raw_map = exchange.fetch_tickers(normalized_symbols)
+            except TypeError:
+                try:
+                    raw_map = exchange.fetch_tickers()
+                except Exception:
+                    logger.warning(
+                        "Batch fetch_tickers() failed; falling back to per-symbol fetch_ticker.",
+                        exc_info=True,
+                    )
+            except Exception:
+                logger.warning(
+                    "Batch fetch_tickers(symbols) failed; falling back to per-symbol fetch_ticker.",
+                    exc_info=True,
+                )
+
+        if isinstance(raw_map, Mapping):
+            for norm in normalized_symbols:
+                raw_entry = raw_map.get(norm)
+                if isinstance(raw_entry, Mapping):
+                    try:
+                        results[norm] = self._parse_ticker_quote(norm, raw_entry)
+                    except Exception:
+                        logger.warning(
+                            "Invalid batch ticker payload for '%s'; will try single fetch.",
+                            norm,
+                            exc_info=True,
+                        )
+
+        for norm in normalized_symbols:
+            if norm in results:
+                continue
+            try:
+                results[norm] = self.fetch_ticker(
+                    norm, allow_dynamic=(norm in dynamic_set)
+                )
+            except Exception:
+                logger.warning(
+                    "Fallback fetch_ticker failed for '%s'; skipping symbol.",
+                    norm,
+                    exc_info=True,
+                )
+
+        return results

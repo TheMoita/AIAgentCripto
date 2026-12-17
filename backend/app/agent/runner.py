@@ -50,6 +50,7 @@ class AgentRunOutcome(BaseModel):
     signal_id: Optional[str] = None
     signal_status: Optional[str] = None
     error_message: Optional[str] = None
+    error_status_code: Optional[int] = Field(default=None, exclude=True)
     execution_result: Optional[ExecutionResult] = Field(default=None, exclude=True)
     signal_reasoning: Optional[str] = Field(default=None, exclude=True)
 
@@ -119,6 +120,8 @@ class TradingAgentRunner:
         indicators: IndicatorSnapshot,
         position_view: Optional[OpenPositionView],
         bot_config: BotConfigRow,
+        trigger_source: str = "scheduled",
+        trigger_reason: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Build isolated quantitative + sanitized context payload (zero secrets/tools)."""
         untrusted_news = self._context_collector.collect(symbol)
@@ -173,6 +176,10 @@ class TradingAgentRunner:
                 "min_confidence": str(bot_config.min_confidence),
                 "execution_mode": bot_config.execution_mode,
             },
+            "trigger": {
+                "source": trigger_source,
+                "reason": trigger_reason,
+            },
             "external_context": untrusted_news,
         }
 
@@ -187,6 +194,8 @@ class TradingAgentRunner:
         now: Optional[datetime] = None,
         degraded_models: Optional[Set[str]] = None,
         allowed_symbols: Optional[Collection[str]] = None,
+        trigger_source: str = "scheduled",
+        trigger_reason: Optional[str] = None,
     ) -> AgentRunOutcome:
         """Invoke LLMProvider, strictly validate JSON, log AgentRunRow, and route through RiskEngine."""
         eval_now = _ensure_utc(now or _utcnow())
@@ -241,6 +250,8 @@ class TradingAgentRunner:
             indicators=indicators,
             position_view=symbol_position,
             bot_config=bot_config,
+            trigger_source=trigger_source,
+            trigger_reason=trigger_reason,
         )
 
         active_degraded = (
@@ -284,6 +295,7 @@ class TradingAgentRunner:
                 status=run_row.status,
                 latency_ms=run_row.latency_ms,
                 error_message=run_row.error_message,
+                error_status_code=exc.status_code,
             )
 
         try:

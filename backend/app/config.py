@@ -92,6 +92,9 @@ class Settings(BaseModel):
     llm_api_key: Optional[str] = Field(default=None)
     llm_base_url: Optional[str] = Field(default=None)
     llm_timeout_seconds: float = Field(default=25.0, gt=0.0, le=300.0)
+    llm_max_retries: int = Field(default=3, ge=0, le=5)
+    llm_retry_jitter_max_seconds: float = Field(default=1.5, ge=0.0, le=5.0)
+    llm_retry_max_delay_seconds: float = Field(default=30.0, ge=1.0, le=120.0)
     llm_max_output_tokens: int = Field(default=1024, ge=64, le=65536)
     llm_thinking_budget: Optional[int] = Field(default=None, ge=0)
     llm_symbol_delay_seconds: float = Field(default=3.0, ge=0.0, le=60.0)
@@ -101,6 +104,7 @@ class Settings(BaseModel):
     scheduler_enabled: bool = False
     monitor_interval_seconds: int = Field(default=120, ge=5)
     analysis_interval_seconds: int = Field(default=14400, ge=60)
+    analysis_start_offset_seconds: int = Field(default=90, ge=0, le=900)
 
     database_url: str = Field(
         default="sqlite:///./data/ai_agent_cripto.db", min_length=1
@@ -110,6 +114,13 @@ class Settings(BaseModel):
     telegram_enabled: bool = False
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
+
+    hybrid_trigger_enabled: bool = True
+    hybrid_price_change_pct: float = Field(default=3.0, gt=0.0, le=100.0)
+    hybrid_window_minutes: int = Field(default=60, ge=1, le=1440)
+    hybrid_cooldown_minutes: int = Field(default=120, ge=1, le=1440)
+    hybrid_skip_near_cycle_minutes: int = Field(default=15, ge=0, le=120)
+    hybrid_max_triggers_per_day: int = Field(default=8, ge=0, le=100)
 
     @field_validator("trading_mode", mode="before")
     @classmethod
@@ -269,6 +280,13 @@ def load_settings(
         llm_api_key=source.get("LLM_API_KEY"),
         llm_base_url=source.get("LLM_BASE_URL"),
         llm_timeout_seconds=float(source.get("LLM_TIMEOUT_SECONDS", "25")),
+        llm_max_retries=int(source.get("LLM_MAX_RETRIES", "3")),
+        llm_retry_jitter_max_seconds=float(
+            source.get("LLM_RETRY_JITTER_MAX_SECONDS", "1.5")
+        ),
+        llm_retry_max_delay_seconds=float(
+            source.get("LLM_RETRY_MAX_DELAY_SECONDS", "30")
+        ),
         llm_max_output_tokens=int(source.get("LLM_MAX_OUTPUT_TOKENS", "1024")),
         llm_thinking_budget=_parse_optional_int(source.get("LLM_THINKING_BUDGET")),
         llm_symbol_delay_seconds=float(source.get("LLM_SYMBOL_DELAY_SECONDS", "3")),
@@ -279,6 +297,9 @@ def load_settings(
         analysis_interval_seconds=int(
             source.get("ANALYSIS_INTERVAL_SECONDS", "14400")
         ),
+        analysis_start_offset_seconds=int(
+            source.get("ANALYSIS_START_OFFSET_SECONDS", "90")
+        ),
         database_url=source.get(
             "DATABASE_URL", "sqlite:///./data/ai_agent_cripto.db"
         ),
@@ -286,4 +307,18 @@ def load_settings(
         telegram_enabled=_parse_bool(source.get("TELEGRAM_ENABLED"), default=False),
         telegram_bot_token=source.get("TELEGRAM_BOT_TOKEN") or "",
         telegram_chat_id=source.get("TELEGRAM_CHAT_ID") or "",
+        hybrid_trigger_enabled=_parse_bool(
+            source.get("HYBRID_TRIGGER_ENABLED"), default=True
+        ),
+        hybrid_price_change_pct=float(
+            source.get("HYBRID_PRICE_CHANGE_PCT", "3.0")
+        ),
+        hybrid_window_minutes=int(source.get("HYBRID_WINDOW_MINUTES", "60")),
+        hybrid_cooldown_minutes=int(source.get("HYBRID_COOLDOWN_MINUTES", "120")),
+        hybrid_skip_near_cycle_minutes=int(
+            source.get("HYBRID_SKIP_NEAR_CYCLE_MINUTES", "15")
+        ),
+        hybrid_max_triggers_per_day=int(
+            source.get("HYBRID_MAX_TRIGGERS_PER_DAY", "8")
+        ),
     )

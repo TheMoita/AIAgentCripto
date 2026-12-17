@@ -1,0 +1,457 @@
+"""Offline unit and integration tests for LLM retry, exponential backoff + jitter, failover, pacing, and Telegram alerts."""
+
+import json
+import logging
+from datetime import datetime, timezone
+from decimal import Decimal
+from pathlib import Path
+from typing import Any, Dict, List
+
+import httpx
+import pytest
+from alembic import command
+from alembic.config import Config
+
+from app.agent.context import ExternalContextProvider, SafeContextCollector
+from app.agent.providers import GeminiLLMProvider, SYSTEM_PROMPT, build_llm_provider
+from app.agent.runner import TradingAgentRunner
+from app.config import Settings, load_settings
+from app.db.session import create_db_engine, create_session_factory
+from app.execution.paper_broker import PaperBroker
+from app.market_data import MarketDataProvider
+from app.scheduler import TradingScheduler, compute_next_analysis_wait_seconds
+from app.services.telegram_notifier import TelegramNotifier
+
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+
+
+def _setup_db(tmp_path: Path, name: str, monkeypatch: pytest.MonkeyPatch) -> str:
+    db_url = f"sqlite:///{tmp_path / name}"
+    monkeypatch.setenv("DATABASE_URL", db_url)
+    cfg = Config(str(BACKEND_DIR / "alembic.ini"))
+    cfg.set_main_option("script_location", str(BACKEND_DIR / "alembic"))
+    cfg.set_main_option("sqlalchemy.url", db_url)
+    command.upgrade(cfg, "head")
+    return db_url
+
+
+def _make_settings(db_url: str, **overrides: Any) -> Settings:
+    params: Dict[str, Any] = {
+        "trading_mode": "PAPER",
+        "market_type": "SPOT",
+        "database_url": db_url,
+        "api_auth_token": "resilience-test-token",
+        "llm_provider": "gemini",
+        "llm_model": "gemini-2.5-pro",
+        "llm_fallback_models": ("gemini-2.5-flash",),
+        "llm_api_key": "secret-gemini-key",
+        "llm_symbol_delay_seconds": 2.5,
+        "scheduler_enabled": False,
+        "telegram_enabled": True,
+        "telegram_bot_token": "12345:TG-SECRET",
+        "telegram_chat_id": "999",
+    }
+    params.update(overrides)
+    return Settings(**params)
+
+
+class _StubExchange:
+    def __init__(self, prices: Dict[str, Decimal]) -> None:
+        self._prices = prices
+
+    def fetch_ticker(self, symbol: str) -> Dict[str, Any]:
+        price = self._prices[symbol]
+        return {"bid": float(price), "ask": float(price), "last": float(price)}
+
+    def fetch_ohlcv(
+        self, symbol: str, timeframe: str = "4h", limit: int = 100
+    ) -> List[List[float]]:
+        base = float(self._prices[symbol])
+        return [
+            [1700000000000 + i * 3600000, base, base * 1.01, base * 0.99, base, 1000.0]
+            for i in range(limit)
+        ]
+
+
+class _NullContextProvider(ExternalContextProvider):
+    def fetch_raw_news(self, symbol: str) -> List[str]:
+        return []
+
+
+def _ok_gemini_json(request: httpx.Request, symbol: str) -> httpx.Response:
+    payload = json.dumps(
+        {
+            "action": "HOLD",
+            "symbol": symbol,
+            "timeframe": "4h",
+            "confidence": 0.55,
+            "stop_loss_pct": None,
+            "take_profit_pct": None,
+            "position_size_pct": None,
+            "reasoning": "Consolidação sem sinal claro entre EMA20 e EMA50.",
+        }
+    )
+    return httpx.Response(
+        200,
+        request=request,
+        json={"candidates": [{"content": {"parts": [{"text": payload}]}}]},
+    )
+
+
+def test_resilience_settings_defaults_and_env_parsing() -> None:
+    defaults = load_settings(env={})
+    assert defaults.llm_max_retries == 3
+    assert defaults.llm_retry_jitter_max_seconds == 1.5
+    assert defaults.llm_retry_max_delay_seconds == 30.0
+    assert defaults.analysis_start_offset_seconds == 90
+
+    custom = load_settings(
+        env={
+            "LLM_PROVIDER": "gemini",
+            "LLM_MODEL": "gemini-2.5-pro",
+            "LLM_FALLBACK_MODELS": "gemini-2.5-flash",
+            "LLM_API_KEY": "secret",
+            "LLM_MAX_RETRIES": "4",
+            "LLM_RETRY_JITTER_MAX_SECONDS": "1.0",
+            "LLM_RETRY_MAX_DELAY_SECONDS": "25",
+            "ANALYSIS_START_OFFSET_SECONDS": "120",
+        }
+    )
+    assert custom.llm_max_retries == 4
+    assert custom.llm_retry_jitter_max_seconds == 1.0
+    assert custom.llm_retry_max_delay_seconds == 25.0
+    assert custom.analysis_start_offset_seconds == 120
+    built = build_llm_provider(custom)
+    assert isinstance(built, GeminiLLMProvider)
+    assert len(built._retry_delays) == 4
+
+
+def test_gemini_recovers_after_503_503_200_with_backoff_jitter_and_no_telegram_alert(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_url = _setup_db(tmp_path, "recover_503.db", monkeypatch)
+    settings = _make_settings(db_url)
+    engine = create_db_engine(db_url)
+    SessionFactory = create_session_factory(engine)
+    broker = PaperBroker(session_factory=SessionFactory, settings=settings)
+    market_data = MarketDataProvider(
+        exchange_id="binance",
+        whitelist_symbols=settings.pair_whitelist,
+        exchange_client=_StubExchange({"BTC/USDT": Decimal("50000")}),
+    )
+
+    attempts = 0
+    sleeps: List[float] = []
+    telegram_messages: List[str] = []
+
+    def tg_handler(request: httpx.Request) -> httpx.Response:
+        telegram_messages.append(json.loads(request.content.decode("utf-8"))["text"])
+        return httpx.Response(200, json={"ok": True})
+
+    notifier = TelegramNotifier(
+        enabled=True,
+        bot_token="12345:TG-SECRET",
+        chat_id="999",
+        http_client=httpx.Client(transport=httpx.MockTransport(tg_handler)),
+    )
+
+    def gemini_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 2:
+            return httpx.Response(503, request=request, text="Model overloaded")
+        return _ok_gemini_json(request, "BTC/USDT")
+
+    provider = GeminiLLMProvider(
+        api_key="secret-gemini-key",
+        model_name="gemini-2.5-pro",
+        fallback_models=("gemini-2.5-flash",),
+        max_retries=3,
+        retry_jitter_max_seconds=1.5,
+        sleep_fn=sleeps.append,
+        jitter_fn=lambda: 0.5,  # adds +0.75s jitter to (2.0, 5.0, 12.0)
+        transport=httpx.MockTransport(gemini_handler),
+    )
+    runner = TradingAgentRunner(
+        settings=settings,
+        broker=broker,
+        llm_provider=provider,
+        context_collector=SafeContextCollector(provider=_NullContextProvider()),
+        sleep_fn=lambda _: None,
+    )
+    scheduler = TradingScheduler(
+        settings=settings,
+        session_factory=SessionFactory,
+        broker=broker,
+        market_data=market_data,
+        agent_runner=runner,
+        notifier=notifier,
+    )
+
+    recorded_warnings: List[str] = []
+
+    class _WarnHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            if record.levelno >= logging.WARNING:
+                recorded_warnings.append(record.getMessage())
+
+    uv_logger = logging.getLogger("uvicorn.error")
+    warn_handler = _WarnHandler()
+    uv_logger.addHandler(warn_handler)
+    try:
+        result = scheduler.run_analysis_cycle(symbol="BTC/USDT")
+
+        assert attempts == 3
+        assert sleeps == [2.75, 5.75]
+        assert len(result.items) == 1
+        assert result.items[0].status == "SUCCESS"
+        assert result.items[0].model_name == "gemini-2.5-pro"
+        assert telegram_messages == []
+
+        assert len(recorded_warnings) == 2
+        assert "symbol=BTC/USDT" in recorded_warnings[0]
+        assert "model=gemini-2.5-pro" in recorded_warnings[0]
+        assert "status=HTTP 503" in recorded_warnings[0]
+        assert "retry_in=2.75s" in recorded_warnings[0]
+    finally:
+        uv_logger.removeHandler(warn_handler)
+        engine.dispose()
+
+
+def test_gemini_respects_retry_after_and_retries_500_502_504_and_connect_error() -> None:
+    calls = 0
+    sleeps: List[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(
+                503, request=request, headers={"Retry-After": "9"}, text="Busy"
+            )
+        if calls == 2:
+            return httpx.Response(
+                429, request=request, headers={"Retry-After": "120"}, text="Rate limited"
+            )
+        if calls == 3:
+            raise httpx.ConnectError("Temporary DNS glitch", request=request)
+        if calls == 4:
+            return httpx.Response(502, request=request, text="Bad Gateway")
+        return _ok_gemini_json(request, "BTC/USDT")
+
+    provider = GeminiLLMProvider(
+        api_key="secret",
+        model_name="gemini-2.5-flash",
+        max_retries=4,
+        retry_jitter_max_seconds=0.0,
+        retry_max_delay_seconds=30.0,
+        sleep_fn=sleeps.append,
+        jitter_fn=lambda: 0.0,
+        transport=httpx.MockTransport(handler),
+    )
+
+    resp = provider.generate_signal(SYSTEM_PROMPT, {"symbol": "BTC/USDT", "timeframe": "4h"})
+    assert resp.model_name == "gemini-2.5-flash"
+    assert calls == 5
+    # 1st respected Retry-After=9, 2nd capped Retry-After=120 -> 30.0, 3rd default 12.0, 4th default 24.0
+    assert sleeps == [9.0, 30.0, 12.0, 24.0]
+
+
+def test_persistent_503_fails_over_to_fallback_without_telegram_alert(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_url = _setup_db(tmp_path, "failover_503.db", monkeypatch)
+    settings = _make_settings(db_url)
+    engine = create_db_engine(db_url)
+    SessionFactory = create_session_factory(engine)
+    broker = PaperBroker(session_factory=SessionFactory, settings=settings)
+    market_data = MarketDataProvider(
+        exchange_id="binance",
+        whitelist_symbols=settings.pair_whitelist,
+        exchange_client=_StubExchange({"ETH/USDT": Decimal("3000")}),
+    )
+
+    pro_attempts = 0
+    flash_attempts = 0
+    sleeps: List[float] = []
+    telegram_messages: List[str] = []
+
+    notifier = TelegramNotifier(
+        enabled=True,
+        bot_token="12345:TG-SECRET",
+        chat_id="999",
+        http_client=httpx.Client(
+            transport=httpx.MockTransport(
+                lambda req: (
+                    telegram_messages.append(json.loads(req.content.decode("utf-8"))["text"])
+                    or httpx.Response(200, json={"ok": True})
+                )
+            )
+        ),
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal pro_attempts, flash_attempts
+        if "gemini-2.5-pro" in request.url.path:
+            pro_attempts += 1
+            return httpx.Response(503, request=request, text="Persistent 503")
+        flash_attempts += 1
+        return _ok_gemini_json(request, "ETH/USDT")
+
+    provider = GeminiLLMProvider(
+        api_key="secret",
+        model_name="gemini-2.5-pro",
+        fallback_models=("gemini-2.5-flash",),
+        max_retries=3,
+        retry_jitter_max_seconds=0.0,
+        sleep_fn=sleeps.append,
+        jitter_fn=lambda: 0.0,
+        transport=httpx.MockTransport(handler),
+    )
+    runner = TradingAgentRunner(
+        settings=settings,
+        broker=broker,
+        llm_provider=provider,
+        context_collector=SafeContextCollector(provider=_NullContextProvider()),
+        sleep_fn=lambda _: None,
+    )
+    scheduler = TradingScheduler(
+        settings=settings,
+        session_factory=SessionFactory,
+        broker=broker,
+        market_data=market_data,
+        agent_runner=runner,
+        notifier=notifier,
+    )
+
+    try:
+        res = scheduler.run_analysis_cycle(symbol="ETH/USDT")
+        assert pro_attempts == 4  # 1 initial + 3 retries
+        assert sleeps == [2.0, 5.0, 12.0]
+        assert flash_attempts == 1
+        assert len(res.items) == 1
+        assert res.items[0].status == "SUCCESS"
+        assert res.items[0].model_name == "gemini-2.5-flash"
+        assert telegram_messages == []
+    finally:
+        engine.dispose()
+
+
+def test_cycle_continues_for_remaining_symbols_and_alerts_telegram_on_definitive_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_url = _setup_db(tmp_path, "partial_failure.db", monkeypatch)
+    settings = _make_settings(
+        db_url,
+        pair_whitelist=frozenset({"BTC/USDT", "ETH/USDT", "SOL/USDT"}),
+        llm_symbol_delay_seconds=2.5,
+    )
+    engine = create_db_engine(db_url)
+    SessionFactory = create_session_factory(engine)
+    broker = PaperBroker(session_factory=SessionFactory, settings=settings)
+    market_data = MarketDataProvider(
+        exchange_id="binance",
+        whitelist_symbols=settings.pair_whitelist,
+        exchange_client=_StubExchange(
+            {
+                "BTC/USDT": Decimal("50000"),
+                "ETH/USDT": Decimal("3000"),
+                "SOL/USDT": Decimal("100"),
+            }
+        ),
+    )
+
+    telegram_messages: List[str] = []
+    pacing_sleeps: List[float] = []
+
+    notifier = TelegramNotifier(
+        enabled=True,
+        bot_token="12345:TG-SECRET",
+        chat_id="999",
+        http_client=httpx.Client(
+            transport=httpx.MockTransport(
+                lambda req: (
+                    telegram_messages.append(json.loads(req.content.decode("utf-8"))["text"])
+                    or httpx.Response(200, json={"ok": True})
+                )
+            )
+        ),
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        user_ctx = json.loads(body["contents"][0]["parts"][0]["text"])
+        sym = user_ctx["symbol"]
+        if sym == "BTC/USDT":
+            return httpx.Response(503, request=request, text="Overloaded for BTC")
+        if sym == "ETH/USDT" and "gemini-2.5-pro" in request.url.path:
+            return httpx.Response(503, request=request, text="Pro degraded")
+        return _ok_gemini_json(request, sym)
+
+    provider = GeminiLLMProvider(
+        api_key="secret",
+        model_name="gemini-2.5-pro",
+        fallback_models=("gemini-2.5-flash",),
+        max_retries=2,
+        retry_jitter_max_seconds=0.0,
+        sleep_fn=lambda _: None,
+        jitter_fn=lambda: 0.0,
+        transport=httpx.MockTransport(handler),
+    )
+    runner = TradingAgentRunner(
+        settings=settings,
+        broker=broker,
+        llm_provider=provider,
+        context_collector=SafeContextCollector(provider=_NullContextProvider()),
+        sleep_fn=pacing_sleeps.append,
+    )
+    scheduler = TradingScheduler(
+        settings=settings,
+        session_factory=SessionFactory,
+        broker=broker,
+        market_data=market_data,
+        agent_runner=runner,
+        notifier=notifier,
+    )
+
+    try:
+        res = scheduler.run_analysis_cycle()
+        by_symbol = {item.symbol: item for item in res.items}
+
+        # BTC/USDT exhausted primary + fallback (503); ETH/USDT and SOL/USDT still succeeded via fallback!
+        assert by_symbol["BTC/USDT"].status == "PROVIDER_ERROR"
+        assert by_symbol["BTC/USDT"].model_name == "gemini-2.5-flash"
+        assert by_symbol["ETH/USDT"].status == "SUCCESS"
+        assert by_symbol["SOL/USDT"].status == "SUCCESS"
+        assert pacing_sleeps == [2.5, 2.5]
+
+        # Single consolidated Telegram error alert mentioning failed symbol, model, and HTTP 503
+        assert len(telegram_messages) == 1
+        alert = telegram_messages[0]
+        assert "Falha LLM (1/3 ativos)" in alert
+        assert "BTC/USDT" in alert
+        assert "gemini-2.5-flash" in alert
+        assert "HTTP 503" in alert
+        assert "ETH/USDT" not in alert
+    finally:
+        engine.dispose()
+
+
+def test_analysis_schedule_staggers_past_4h_candle_boundary() -> None:
+    # At 07:59:30 UTC, next 4h boundary is 08:00:00 (30s away) -> staggered +90s => 120s
+    now_before = datetime(2026, 12, 17, 7, 59, 30, tzinfo=timezone.utc)
+    assert (
+        compute_next_analysis_wait_seconds(
+            now_before, interval_seconds=14400, offset_seconds=90, jitter_seconds=12.0
+        )
+        == 132.0
+    )
+
+    # At 08:00:00 UTC exact boundary, next scheduled run targets 12:01:30 UTC
+    at_boundary = datetime(2026, 12, 17, 8, 0, 0, tzinfo=timezone.utc)
+    assert (
+        compute_next_analysis_wait_seconds(
+            at_boundary, interval_seconds=14400, offset_seconds=90, jitter_seconds=0.0
+        )
+        == 14490.0
+    )

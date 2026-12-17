@@ -1,9 +1,10 @@
 """Dual-job background scheduler and manual cycle orchestrator for Phase 3."""
 
 import logging
+import random
 import threading
-from datetime import datetime, timezone
-from typing import Dict, List, Optional, Set
+from datetime import datetime, timedelta, timezone
+from typing import Callable, Dict, List, Optional, Set
 
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
@@ -18,6 +19,7 @@ from app.execution.paper_broker import PaperBroker
 from app.market.scanner import DynamicMarketScanner
 from app.market_data import MarketDataProvider, TickerQuote, compute_indicators
 from app.models import _normalize_symbol
+from app.services.hybrid_trigger import HybridTriggerDetector, HybridTriggerEvent
 from app.services.telegram_notifier import TelegramNotifier, notify_execution_result
 from app.services.trading_service import expire_stale_signals
 
@@ -26,6 +28,26 @@ logger = logging.getLogger(__name__)
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def compute_next_analysis_wait_seconds(
+    now: datetime,
+    interval_seconds: int,
+    offset_seconds: int = 90,
+    jitter_seconds: float = 0.0,
+) -> float:
+    """Stagger hourly/4h analysis runs past the :00 UTC candle boundary to avoid API spikes."""
+    if interval_seconds < 3600:
+        return float(max(1, interval_seconds))
+    utc_now = now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc)
+    epoch = utc_now.timestamp()
+    next_boundary = ((int(epoch) // interval_seconds) + 1) * interval_seconds
+    target_ts = next_boundary + max(0, offset_seconds) + max(0.0, jitter_seconds)
+    wait = target_ts - epoch
+    if wait < 1.0:
+        target_ts += interval_seconds
+        wait = target_ts - epoch
+    return max(1.0, wait)
 
 
 class MonitorCycleResult(BaseModel):
@@ -61,6 +83,8 @@ class TradingScheduler:
         agent_runner: TradingAgentRunner,
         scanner: Optional[DynamicMarketScanner] = None,
         notifier: Optional[TelegramNotifier] = None,
+        hybrid_trigger: Optional[HybridTriggerDetector] = None,
+        hybrid_dispatcher: Optional[Callable[[HybridTriggerEvent], None]] = None,
     ) -> None:
         self._settings = settings
         self._session_factory = session_factory
@@ -69,6 +93,17 @@ class TradingScheduler:
         self._agent_runner = agent_runner
         self._scanner = scanner or DynamicMarketScanner(market_data)
         self._notifier = notifier
+        self._hybrid_trigger = hybrid_trigger or HybridTriggerDetector(
+            enabled=settings.hybrid_trigger_enabled,
+            price_change_pct=settings.hybrid_price_change_pct,
+            window_minutes=settings.hybrid_window_minutes,
+            cooldown_minutes=settings.hybrid_cooldown_minutes,
+            skip_near_cycle_minutes=settings.hybrid_skip_near_cycle_minutes,
+            max_triggers_per_day=settings.hybrid_max_triggers_per_day,
+        )
+        self._hybrid_dispatcher = hybrid_dispatcher
+        self._last_regular_cycle_at: Optional[datetime] = None
+        self._next_regular_cycle_at: Optional[datetime] = None
 
         self._monitor_lock = threading.Lock()
         self._analysis_lock = threading.Lock()
@@ -156,7 +191,22 @@ class TradingScheduler:
         self._threads = []
 
     def _run_loop(self, job_name: str, interval_seconds: int, fn: object) -> None:
-        while not self._stop_event.wait(timeout=interval_seconds):
+        while True:
+            if job_name == "analysis_job":
+                wait_seconds = compute_next_analysis_wait_seconds(
+                    now=_utcnow(),
+                    interval_seconds=interval_seconds,
+                    offset_seconds=self._settings.analysis_start_offset_seconds,
+                    jitter_seconds=random.uniform(0.0, 30.0),
+                )
+                self._next_regular_cycle_at = _utcnow() + timedelta(
+                    seconds=wait_seconds
+                )
+            else:
+                wait_seconds = float(interval_seconds)
+
+            if self._stop_event.wait(timeout=wait_seconds):
+                break
             try:
                 fn()  # type: ignore[operator]
             except Exception as exc:
@@ -198,19 +248,10 @@ class TradingScheduler:
                         ).all()
                     }
                     all_syms = sorted(whitelist_syms | open_pos_syms)
-                    tickers = {}
-                    for sym in all_syms:
-                        try:
-                            tickers[sym] = self._market_data.fetch_ticker(
-                                sym,
-                                allow_dynamic=(sym not in whitelist_syms),
-                            )
-                        except Exception:
-                            logger.warning(
-                                "monitor_job failed fetching ticker for '%s'; skipping symbol.",
-                                sym,
-                                exc_info=True,
-                            )
+                    tickers = self._market_data.fetch_tickers_for_symbols(
+                        all_syms,
+                        allow_dynamic_symbols=(open_pos_syms - whitelist_syms),
+                    )
 
                 report = self._broker.evaluate_open_positions(
                     tickers, session=session, now=eval_now
@@ -234,6 +275,19 @@ class TradingScheduler:
                             ),
                         )
 
+                hybrid_events = self._hybrid_trigger.evaluate_tickers(
+                    tickers,
+                    now=eval_now,
+                    is_cycle_running=self.is_analysis_running,
+                    kill_switch_active=bool(
+                        bot_config.kill_switch or report.kill_switch_triggered
+                    ),
+                    last_cycle_at=self._last_regular_cycle_at,
+                    next_cycle_at=self._next_regular_cycle_at,
+                )
+                for event in hybrid_events:
+                    self._dispatch_hybrid_event(event)
+
                 return MonitorCycleResult(
                     skipped_locked=False,
                     expired_signals_count=expired_count,
@@ -242,11 +296,59 @@ class TradingScheduler:
         finally:
             self._monitor_lock.release()
 
+    def _dispatch_hybrid_event(self, event: HybridTriggerEvent) -> None:
+        """Schedule single-symbol hybrid LLM analysis without blocking the 60s monitor loop."""
+        if self._hybrid_dispatcher is not None:
+            self._hybrid_dispatcher(event)
+            return
+
+        if not self.reserve_analysis_cycle():
+            self._hybrid_trigger.revert_trigger(event.symbol)
+            logger.info(
+                "Hybrid trigger skipped for %s: analysis lock acquired concurrently",
+                event.symbol,
+            )
+            return
+
+        safe_sym = event.symbol.replace("/", "-")
+        thread = threading.Thread(
+            target=self._run_reserved_hybrid_thread,
+            args=(event,),
+            daemon=True,
+            name=f"hybrid-analysis-{safe_sym}",
+        )
+        try:
+            thread.start()
+        except Exception:
+            self.release_analysis_cycle()
+            self._hybrid_trigger.revert_trigger(event.symbol)
+            logger.exception(
+                "Failed to spawn hybrid analysis thread for %s", event.symbol
+            )
+
+    def _run_reserved_hybrid_thread(self, event: HybridTriggerEvent) -> None:
+        try:
+            self.run_reserved_analysis_cycle(
+                symbol=event.symbol,
+                trigger_source="hybrid_event",
+                trigger_reason=event.reason,
+                hybrid_note=event.telegram_note,
+            )
+        except Exception:
+            logger.exception(
+                "Hybrid background analysis failed for %s (%s)",
+                event.symbol,
+                event.reason,
+            )
+
     def run_analysis_cycle(
         self,
         symbol: Optional[str] = None,
         timeframe: Optional[str] = None,
         now: Optional[datetime] = None,
+        trigger_source: str = "scheduled",
+        trigger_reason: Optional[str] = None,
+        hybrid_note: str = "",
     ) -> AnalysisCycleResult:
         """Run AI analysis across whitelisted pairs (blocked if kill_switch=True)."""
         target_timeframe = (timeframe or self._settings.analysis_timeframe).strip()
@@ -261,6 +363,9 @@ class TradingScheduler:
                 symbol=symbol,
                 timeframe=target_timeframe,
                 now=now,
+                trigger_source=trigger_source,
+                trigger_reason=trigger_reason,
+                hybrid_note=hybrid_note,
             )
         except Exception as exc:
             if self._notifier is not None:
@@ -275,6 +380,9 @@ class TradingScheduler:
         symbol: Optional[str] = None,
         timeframe: Optional[str] = None,
         now: Optional[datetime] = None,
+        trigger_source: str = "scheduled",
+        trigger_reason: Optional[str] = None,
+        hybrid_note: str = "",
     ) -> AnalysisCycleResult:
         """Execute an analysis cycle whose lock was already acquired via reserve_analysis_cycle."""
         target_timeframe = (timeframe or self._settings.analysis_timeframe).strip()
@@ -283,6 +391,9 @@ class TradingScheduler:
                 symbol=symbol,
                 timeframe=target_timeframe,
                 now=now,
+                trigger_source=trigger_source,
+                trigger_reason=trigger_reason,
+                hybrid_note=hybrid_note,
             )
         except Exception as exc:
             if self._notifier is not None:
@@ -297,9 +408,14 @@ class TradingScheduler:
         symbol: Optional[str] = None,
         timeframe: Optional[str] = None,
         now: Optional[datetime] = None,
+        trigger_source: str = "scheduled",
+        trigger_reason: Optional[str] = None,
+        hybrid_note: str = "",
     ) -> AnalysisCycleResult:
         target_timeframe = (timeframe or self._settings.analysis_timeframe).strip()
         eval_now = now or _utcnow()
+        if symbol is None and trigger_source == "scheduled":
+            self._last_regular_cycle_at = eval_now
         with self._session_factory() as session:
             bot_config = ensure_bot_config(session, self._settings)
             whitelist = [
@@ -406,9 +522,22 @@ class TradingScheduler:
                         now=now,
                         degraded_models=cycle_degraded_models,
                         allowed_symbols=target_symbols,
+                        trigger_source=trigger_source,
+                        trigger_reason=trigger_reason,
                     )
                     session.commit()
                     outcomes.append(outcome)
+                    if (
+                        trigger_source == "hybrid_event"
+                        and outcome.execution_result is None
+                        and outcome.status == "SUCCESS"
+                    ):
+                        logger.info(
+                            "Hybrid run for %s (%s) resulted in HOLD/non-executed (%s); no Telegram alert sent.",
+                            sym,
+                            trigger_reason or "n/a",
+                            outcome.signal_status,
+                        )
                     if (
                         self._notifier is not None
                         and outcome.execution_result is not None
@@ -418,6 +547,7 @@ class TradingScheduler:
                             outcome.execution_result,
                             self._settings.trading_mode,
                             reason=outcome.signal_reasoning or "",
+                            hybrid_note=hybrid_note,
                         )
                 except Exception as exc:
                     session.rollback()
@@ -454,14 +584,31 @@ class TradingScheduler:
 
             if self._notifier is not None:
                 attempted = [item for item in outcomes if item.status != "SKIPPED"]
-                if attempted and all(
-                    item.status in ("PROVIDER_ERROR", "VALIDATION_ERROR")
+                failed = [
+                    item
                     for item in attempted
-                ):
-                    last_error = attempted[-1].error_message or "Sem detalhes."
+                    if item.status in ("PROVIDER_ERROR", "VALIDATION_ERROR")
+                ]
+                if failed:
+                    summary_lines = []
+                    for item in failed:
+                        code_label = (
+                            f"HTTP {item.error_status_code}"
+                            if item.error_status_code is not None
+                            else item.status
+                        )
+                        detail_snippet = (item.error_message or "Sem detalhes.")[:120]
+                        summary_lines.append(
+                            f"{item.symbol} [{item.model_name}] ({code_label}): {detail_snippet}"
+                        )
+                    context_label = (
+                        "Ciclo de Análise AI"
+                        if len(failed) == len(attempted)
+                        else f"Falha LLM ({len(failed)}/{len(attempted)} ativos)"
+                    )
                     self._notifier.notify_error(
-                        "Ciclo de Análise AI",
-                        f"Todos os {len(attempted)} pares falharam ({target_timeframe}). Último erro: {last_error}",
+                        context_label,
+                        "\n".join(summary_lines),
                     )
 
             return AnalysisCycleResult(

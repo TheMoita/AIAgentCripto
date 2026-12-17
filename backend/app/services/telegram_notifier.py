@@ -183,6 +183,7 @@ class TelegramNotifier:
         pnl_usdt: Any,
         pnl_pct: Any,
         trading_mode: str,
+        hybrid_note: str = "",
     ) -> bool:
         """Notify when a Spot position is closed (SL, TP, SIGNAL, or MANUAL)."""
         is_loss = False
@@ -193,13 +194,16 @@ class TelegramNotifier:
             pass
         icon = "🔴" if is_loss else "✅"
         pct_str = f"{_fmt_num(pnl_pct, signed=True)}%" if pnl_pct is not None else "N/A"
-        text = (
+        lines = [
             f"{icon} <b>FECHO {html.escape(str(symbol))}</b> "
-            f"({html.escape(str(trigger))}) [<code>{html.escape(str(trading_mode))}</code>]\n"
-            f"• Saída: <code>{_fmt_price(exit_price)}</code>\n"
-            f"• PnL: <code>{_fmt_num(pnl_usdt, signed=True)} USDT</code> (<code>{pct_str}</code>)"
-        )
-        return self.send(text)
+            f"({html.escape(str(trigger))}) [<code>{html.escape(str(trading_mode))}</code>]",
+            f"• Saída: <code>{_fmt_price(exit_price)}</code>",
+            f"• PnL: <code>{_fmt_num(pnl_usdt, signed=True)} USDT</code> (<code>{pct_str}</code>)",
+        ]
+        cleaned_note = (hybrid_note or "").strip()
+        if cleaned_note:
+            lines.append(f"• {html.escape(cleaned_note[:160])}")
+        return self.send("\n".join(lines))
 
     def notify_error(self, context: str, detail: str) -> bool:
         """Notify on a critical system or LLM cycle error."""
@@ -216,11 +220,19 @@ def notify_execution_result(
     execution: Optional["ExecutionResult"],
     trading_mode: str,
     reason: str = "",
+    hybrid_note: str = "",
 ) -> bool:
     """Dispatch open/close Telegram alert for a committed ExecutionResult."""
     if notifier is None or execution is None or not notifier.is_configured:
         return False
     if execution.side == "BUY":
+        combined_reason = (reason or "").strip()
+        if hybrid_note.strip():
+            combined_reason = (
+                f"{hybrid_note.strip()} — {combined_reason}"
+                if combined_reason
+                else hybrid_note.strip()
+            )
         return notifier.notify_open(
             symbol=execution.symbol,
             entry_price=execution.fill_price,
@@ -228,7 +240,7 @@ def notify_execution_result(
             stop_loss=execution.stop_loss_price,
             take_profit=execution.take_profit_price,
             trading_mode=trading_mode,
-            reason=reason,
+            reason=combined_reason,
         )
     return notifier.notify_close(
         symbol=execution.symbol,
@@ -237,4 +249,5 @@ def notify_execution_result(
         pnl_usdt=execution.realized_pnl_quote,
         pnl_pct=execution.realized_pnl_pct,
         trading_mode=trading_mode,
+        hybrid_note=hybrid_note,
     )

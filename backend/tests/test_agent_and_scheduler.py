@@ -1150,7 +1150,7 @@ def test_gemini_retries_503_429_timeout_fallback_thinking_budget_and_usage_metad
             },
         )
 
-    # Uses default retry_delays=(2.0,) -> max 1 retry of 2s per model
+    # Explicit short 1-retry schedule for fast failover verification
     provider_no_budget = GeminiLLMProvider(
         api_key="test-key-secret",
         model_name=settings.llm_model,
@@ -1158,6 +1158,8 @@ def test_gemini_retries_503_429_timeout_fallback_thinking_budget_and_usage_metad
         timeout_seconds=settings.llm_timeout_seconds,
         max_output_tokens=settings.llm_max_output_tokens,
         thinking_budget=settings.llm_thinking_budget,
+        retry_delays=(2.0,),
+        retry_jitter_max_seconds=0.0,
         sleep_fn=sleep_calls.append,
         transport=httpx.MockTransport(transport_handler),
     )
@@ -1413,6 +1415,8 @@ def test_degraded_models_skipped_in_same_cycle_and_reset_next_cycle(
         model_name=settings.llm_model,
         fallback_models=settings.llm_fallback_models,
         timeout_seconds=settings.llm_timeout_seconds,
+        retry_delays=(2.0,),
+        retry_jitter_max_seconds=0.0,
         sleep_fn=sleep_calls.append,
         transport=httpx.MockTransport(handler),
     )
