@@ -572,3 +572,149 @@ def test_fastapi_phase2_endpoints_copilot_execute_orders_portfolio_and_kill_swit
     assert sell_resp.status_code == 200
     assert sell_resp.json()["signal"]["status"] == "EXECUTED"
     assert sell_resp.json()["execution"]["side"] == "SELL"
+
+
+class _DynamicPriceCcxt:
+    def __init__(self, initial_price: float) -> None:
+        self.price = initial_price
+        self.fail = False
+        self.batch_calls = 0
+
+    def fetch_tickers(self, symbols=None):
+        self.batch_calls += 1
+        if self.fail:
+            raise TimeoutError("Binance simulated timeout")
+        target = symbols or ["BTC/USDT"]
+        return {
+            sym: {
+                "bid": self.price,
+                "ask": self.price,
+                "last": self.price,
+                "timestamp": 1700000000000,
+            }
+            for sym in target
+        }
+
+    def fetch_ticker(self, symbol):
+        if self.fail:
+            raise TimeoutError("Binance simulated timeout")
+        return {
+            "bid": self.price,
+            "ask": self.price,
+            "last": self.price,
+            "timestamp": 1700000000000,
+        }
+
+
+def test_portfolio_live_prices_refresh_cache_and_graceful_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_url = _setup_db(tmp_path, "portfolio_live_prices.db", monkeypatch)
+    settings = _make_settings(db_url)
+    exchange = _DynamicPriceCcxt(initial_price=50000.0)
+    market_data = MarketDataProvider(
+        exchange_id="binance",
+        whitelist_symbols=settings.pair_whitelist,
+        exchange_client=exchange,
+    )
+    app = create_app(settings=settings, market_data_provider=market_data)
+    client = TestClient(app)
+    headers = {"Authorization": f"Bearer {AUTH_TOKEN}"}
+
+    # Open BTC/USDT position (fill price = 50000 * 1.0005 = 50025.00; notional = 100 USDT)
+    buy_resp = client.post(
+        "/api/v1/paper/execute-signal",
+        headers=headers,
+        json={
+            "signal": {
+                "action": "BUY",
+                "symbol": "BTC/USDT",
+                "timeframe": "4h",
+                "confidence": "0.85",
+                "stop_loss_pct": "0.03",
+                "take_profit_pct": "0.08",
+                "position_size_pct": "0.10",
+                "reasoning": "Test live mark-to-market.",
+            },
+            "ticker": {
+                "symbol": "BTC/USDT",
+                "bid": "50000",
+                "ask": "50000",
+                "last": "50000",
+            },
+            "auto_execute": True,
+        },
+    )
+    assert buy_resp.status_code == 200
+    assert buy_resp.json()["signal"]["status"] == "EXECUTED"
+
+    # Market rises to 55000 -> force refresh reflects real market price & unrealized PnL
+    exchange.price = 55000.0
+    calls_before = exchange.batch_calls
+    live_resp = client.get("/api/v1/portfolio?refresh_prices=true", headers=headers)
+    assert live_resp.status_code == 200
+    assert exchange.batch_calls == calls_before + 1
+
+    body = live_resp.json()
+    pos = body["open_positions"][0]
+    assert Decimal(pos["current_price"]) == Decimal("55000")
+    assert Decimal(pos["current_price"]) != Decimal(pos["entry_price"])
+    assert Decimal(pos["market_value_quote"]) > Decimal(pos["cost_basis_quote"])
+    assert Decimal(pos["unrealized_pnl_quote"]) > Decimal("0")
+    assert Decimal(pos["unrealized_pnl_pct"]) > Decimal("0")
+    assert Decimal(body["balance"]["unrealized_pnl_quote"]) == Decimal(
+        pos["unrealized_pnl_quote"]
+    )
+    assert Decimal(body["balance"]["total_equity_quote"]) > Decimal("1000")
+
+    # Within short TTL cache (8s), normal GET avoids extra Binance batch call
+    cached_resp = client.get("/api/v1/portfolio", headers=headers)
+    assert cached_resp.status_code == 200
+    assert exchange.batch_calls == calls_before + 1
+    assert Decimal(cached_resp.json()["open_positions"][0]["current_price"]) == Decimal(
+        "55000"
+    )
+
+    # Market moves to 52500 -> refresh_prices=true bypasses cache and fetches fresh quote
+    exchange.price = 52500.0
+    refreshed_resp = client.get(
+        "/api/v1/portfolio?refresh_prices=true", headers=headers
+    )
+    assert refreshed_resp.status_code == 200
+    assert exchange.batch_calls == calls_before + 2
+    assert Decimal(
+        refreshed_resp.json()["open_positions"][0]["current_price"]
+    ) == Decimal("52500")
+
+    # Also update snapshot via monitor cycle at 53000 so snapshot holds latest price
+    exchange.price = 53000.0
+    mon_resp = client.post("/api/v1/monitor/run", headers=headers)
+    assert mon_resp.status_code == 200
+
+    # Binance outage / timeout -> HTTP 200 graceful fallback to last cached price (53000)
+    exchange.fail = True
+    fallback_resp = client.get(
+        "/api/v1/portfolio?refresh_prices=true", headers=headers
+    )
+    assert fallback_resp.status_code == 200
+    assert Decimal(
+        fallback_resp.json()["open_positions"][0]["current_price"]
+    ) == Decimal("53000")
+
+    # Cold-cache restart + Binance outage -> falls back to latest DB snapshot price (53000)
+    cold_exchange = _DynamicPriceCcxt(initial_price=50000.0)
+    cold_exchange.fail = True
+    cold_market = MarketDataProvider(
+        exchange_id="binance",
+        whitelist_symbols=settings.pair_whitelist,
+        exchange_client=cold_exchange,
+    )
+    cold_app = create_app(settings=settings, market_data_provider=cold_market)
+    cold_client = TestClient(cold_app)
+    cold_resp = cold_client.get(
+        "/api/v1/portfolio?refresh_prices=true", headers=headers
+    )
+    assert cold_resp.status_code == 200
+    assert Decimal(
+        cold_resp.json()["open_positions"][0]["current_price"]
+    ) == Decimal("53000")

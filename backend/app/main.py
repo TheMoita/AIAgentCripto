@@ -17,7 +17,13 @@ from app.agent.providers import LLMProvider, build_llm_provider
 from app.agent.runner import TradingAgentRunner
 from app.auth import require_api_auth
 from app.config import Settings, load_settings
-from app.db.models import AgentRunRow, OrderRow, PortfolioSnapshotRow, SignalRow
+from app.db.models import (
+    AgentRunRow,
+    OrderRow,
+    PaperPositionRow,
+    PortfolioSnapshotRow,
+    SignalRow,
+)
 from app.db.session import create_db_engine, create_session_factory, ensure_bot_config
 from app.execution.base import BalanceSnapshot, ExecutionResult, OpenPositionView, UtcDateTime
 from app.execution.paper_broker import PaperBroker
@@ -622,15 +628,62 @@ def create_app(
         response_model=PortfolioResponse,
         dependencies=[Depends(require_api_auth)],
     )
-    def get_portfolio() -> PortfolioResponse:
+    def get_portfolio(
+        refresh_prices: bool = Query(default=False),
+    ) -> PortfolioResponse:
         with session_factory() as session:
-            balance = broker.get_balances(session=session)
-            positions = broker.get_open_positions(session=session)
+            open_pos_syms = list(
+                dict.fromkeys(
+                    _normalize_symbol(sym)
+                    for sym in session.scalars(
+                        select(PaperPositionRow.symbol).where(
+                            PaperPositionRow.status == "OPEN"
+                        )
+                    ).all()
+                )
+            )
             latest = session.scalars(
                 select(PortfolioSnapshotRow)
                 .order_by(PortfolioSnapshotRow.snapshot_at.desc())
                 .limit(1)
             ).first()
+
+            tickers: Dict[str, TickerQuote] = {}
+            if open_pos_syms:
+                tickers = market_data.get_latest_tickers_for_symbols(
+                    open_pos_syms,
+                    allow_dynamic_symbols=open_pos_syms,
+                    max_age_seconds=8.0,
+                    force_refresh=refresh_prices,
+                )
+                # Fallback to last persisted mark-to-market price from latest snapshot if unavailable.
+                if latest is not None and isinstance(latest.positions, list):
+                    missing_syms = [s for s in open_pos_syms if s not in tickers]
+                    if missing_syms:
+                        snap_prices: Dict[str, Decimal] = {}
+                        for entry in latest.positions:
+                            if not isinstance(entry, dict):
+                                continue
+                            raw_sym = entry.get("symbol")
+                            raw_price = entry.get("current_price")
+                            if not raw_sym or raw_price is None:
+                                continue
+                            try:
+                                norm = _normalize_symbol(str(raw_sym))
+                                px = Decimal(str(raw_price))
+                                if px.is_finite() and px > Decimal("0"):
+                                    snap_prices[norm] = px
+                            except Exception:
+                                continue
+                        for sym in missing_syms:
+                            px = snap_prices.get(sym)
+                            if px is not None:
+                                tickers[sym] = TickerQuote(
+                                    symbol=sym, bid=px, ask=px, last=px
+                                )
+
+            balance = broker.get_balances(tickers=tickers, session=session)
+            positions = broker.get_open_positions(tickers=tickers, session=session)
             session.commit()
 
             snapshot_view = (

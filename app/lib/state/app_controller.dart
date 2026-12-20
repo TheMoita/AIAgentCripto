@@ -170,7 +170,7 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  Future<void> refreshAll() async {
+  Future<void> refreshAll({bool refreshPrices = false}) async {
     _isRefreshing = true;
     _errorMessage = null;
     _isAuthError = false;
@@ -189,7 +189,7 @@ class AppController extends ChangeNotifier {
 
       final results = await Future.wait<dynamic>([
         _apiService.getConfig(),
-        _apiService.getPortfolio(),
+        _apiService.getPortfolio(refreshPrices: refreshPrices),
         _apiService.getSignals(
           limit: 50,
           offset: 0,

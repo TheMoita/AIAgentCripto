@@ -266,6 +266,8 @@ class TradingScheduler:
                         all_syms,
                         allow_dynamic_symbols=(set(all_syms) - whitelist_syms),
                     )
+                if tickers:
+                    self._market_data.update_ticker_cache(tickers)
 
                 report = self._broker.evaluate_open_positions(
                     tickers, session=session, now=eval_now

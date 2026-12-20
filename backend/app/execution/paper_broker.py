@@ -611,6 +611,11 @@ class PaperBroker(ExecutionBroker):
             current_price = ticker.last if ticker is not None else pos.entry_price
             market_value = _q8(pos.quantity * current_price)
             unrealized_pnl = _q8(market_value - pos.cost_basis_quote)
+            unrealized_pnl_pct = (
+                _q8((unrealized_pnl / pos.cost_basis_quote) * Decimal("100"))
+                if pos.cost_basis_quote > Decimal("0")
+                else Decimal("0.00000000")
+            )
             views.append(
                 OpenPositionView(
                     position_id=pos.id,
@@ -621,6 +626,7 @@ class PaperBroker(ExecutionBroker):
                     current_price=current_price,
                     market_value_quote=market_value,
                     unrealized_pnl_quote=unrealized_pnl,
+                    unrealized_pnl_pct=unrealized_pnl_pct,
                     stop_loss_price=pos.stop_loss_price,
                     take_profit_price=pos.take_profit_price,
                     opened_at=pos.opened_at,
@@ -692,6 +698,7 @@ class PaperBroker(ExecutionBroker):
                 "current_price": str(v.current_price),
                 "market_value_quote": str(v.market_value_quote),
                 "unrealized_pnl_quote": str(v.unrealized_pnl_quote),
+                "unrealized_pnl_pct": str(v.unrealized_pnl_pct),
                 "stop_loss_price": str(v.stop_loss_price)
                 if v.stop_loss_price is not None
                 else None,

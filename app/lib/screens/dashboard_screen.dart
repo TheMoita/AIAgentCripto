@@ -262,7 +262,7 @@ class DashboardScreen extends StatelessWidget {
           child: RefreshIndicator(
             color: PhantomColors.accent,
             backgroundColor: PhantomColors.surfaceElevated,
-            onRefresh: controller.refreshAll,
+            onRefresh: () => controller.refreshAll(refreshPrices: true),
             child: ListView(
               physics: const AlwaysScrollableScrollPhysics(),
               padding: const EdgeInsets.fromLTRB(
@@ -413,7 +413,7 @@ class DashboardScreen extends StatelessWidget {
                   const SizedBox(height: 14),
                   ErrorRetryView(
                     message: controller.errorMessage!,
-                    onRetry: controller.refreshAll,
+                    onRetry: () => controller.refreshAll(refreshPrices: true),
                     onOpenSettings: controller.isAuthError ? onOpenSettings : null,
                   ),
                 ],

@@ -106,6 +106,7 @@ class OpenPositionView(BaseModel):
     current_price: Decimal
     market_value_quote: Decimal
     unrealized_pnl_quote: Decimal
+    unrealized_pnl_pct: Decimal = Decimal("0.00000000")
     stop_loss_price: Optional[Decimal] = None
     take_profit_price: Optional[Decimal] = None
     opened_at: UtcDateTime

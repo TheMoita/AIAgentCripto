@@ -26,10 +26,13 @@ class FakeTradingApiService implements TradingApiService {
   Object? approveError;
   Object? rejectError;
   Object? killSwitchError;
+  Object? portfolioError;
   String nextCycleTriggerStatus = 'started';
 
   final List<String> calls = [];
   bool? lastKillSwitchValue;
+  bool? lastPortfolioRefreshPrices;
+  int portfolioRefreshCalls = 0;
   String? lastApprovedSignalId;
   String? lastRejectedSignalId;
 
@@ -304,8 +307,15 @@ class FakeTradingApiService implements TradingApiService {
   }
 
   @override
-  Future<PortfolioSummary> getPortfolio() async {
+  Future<PortfolioSummary> getPortfolio({bool refreshPrices = false}) async {
     calls.add('getPortfolio');
+    lastPortfolioRefreshPrices = refreshPrices;
+    if (refreshPrices) {
+      portfolioRefreshCalls += 1;
+    }
+    if (portfolioError != null) {
+      throw portfolioError!;
+    }
     return portfolio;
   }
 

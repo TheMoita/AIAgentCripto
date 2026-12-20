@@ -2,7 +2,9 @@
 
 from decimal import Decimal, ROUND_HALF_UP
 import logging
-from typing import Any, Collection, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Set
+import threading
+import time
+from typing import Any, Collection, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 import ccxt
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -195,6 +197,97 @@ class MarketDataProvider:
         self.whitelist_symbols = normalized_whitelist
         self._exchange = exchange_client
         self._timeout_ms = timeout_ms
+        self._ticker_cache_lock = threading.Lock()
+        self._ticker_cache: Dict[str, Tuple[float, TickerQuote]] = {}
+
+    def update_ticker_cache(
+        self,
+        tickers: Mapping[str, TickerQuote],
+        now_monotonic: Optional[float] = None,
+    ) -> None:
+        """Record latest fetched/monitor TickerQuotes in the in-memory cache."""
+        if not tickers:
+            return
+        ts = time.monotonic() if now_monotonic is None else float(now_monotonic)
+        with self._ticker_cache_lock:
+            for raw_symbol, quote in tickers.items():
+                norm = _normalize_symbol(raw_symbol)
+                self._ticker_cache[norm] = (ts, quote)
+
+    def get_cached_tickers(
+        self,
+        symbols: Collection[str],
+        max_age_seconds: Optional[float] = None,
+        now_monotonic: Optional[float] = None,
+    ) -> Dict[str, TickerQuote]:
+        """Return cached TickerQuotes for requested symbols (optionally bounded by max age)."""
+        if not symbols:
+            return {}
+        now_ts = time.monotonic() if now_monotonic is None else float(now_monotonic)
+        out: Dict[str, TickerQuote] = {}
+        with self._ticker_cache_lock:
+            for raw_symbol in symbols:
+                norm = _normalize_symbol(raw_symbol)
+                entry = self._ticker_cache.get(norm)
+                if entry is None:
+                    continue
+                cached_ts, quote = entry
+                if max_age_seconds is None or (now_ts - cached_ts) <= max_age_seconds:
+                    out[norm] = quote
+        return out
+
+    def get_latest_tickers_for_symbols(
+        self,
+        symbols: Collection[str],
+        allow_dynamic_symbols: Optional[Collection[str]] = None,
+        max_age_seconds: float = 8.0,
+        force_refresh: bool = False,
+    ) -> Dict[str, TickerQuote]:
+        """Fetch tickers via one batch call with short TTL cache and stale-cache fallback."""
+        normalized_symbols: List[str] = []
+        seen: Set[str] = set()
+        for raw_symbol in symbols:
+            norm = _normalize_symbol(raw_symbol)
+            if norm not in seen:
+                seen.add(norm)
+                normalized_symbols.append(norm)
+
+        if not normalized_symbols:
+            return {}
+
+        if force_refresh:
+            fresh: Dict[str, TickerQuote] = {}
+            to_fetch = normalized_symbols
+        else:
+            fresh = self.get_cached_tickers(
+                normalized_symbols, max_age_seconds=max_age_seconds
+            )
+            to_fetch = [sym for sym in normalized_symbols if sym not in fresh]
+            if not to_fetch:
+                return fresh
+
+        fetched: Dict[str, TickerQuote] = {}
+        try:
+            fetched = self.fetch_tickers_for_symbols(
+                to_fetch,
+                allow_dynamic_symbols=allow_dynamic_symbols,
+            )
+        except Exception:
+            logger.warning(
+                "Batch ticker refresh failed for %s; falling back to cached prices.",
+                to_fetch,
+                exc_info=True,
+            )
+
+        merged: Dict[str, TickerQuote] = dict(fresh)
+        merged.update(fetched)
+
+        missing = [sym for sym in normalized_symbols if sym not in merged]
+        if missing:
+            stale = self.get_cached_tickers(missing, max_age_seconds=None)
+            merged.update(stale)
+
+        return merged
 
     def _get_exchange(self) -> Any:
         if self._exchange is not None:
@@ -291,7 +384,9 @@ class MarketDataProvider:
         )
         exchange = self._get_exchange()
         raw = exchange.fetch_ticker(normalized)
-        return self._parse_ticker_quote(normalized, raw)
+        quote = self._parse_ticker_quote(normalized, raw)
+        self.update_ticker_cache({normalized: quote})
+        return quote
 
     def fetch_tickers_for_symbols(
         self,
@@ -360,4 +455,6 @@ class MarketDataProvider:
                     exc_info=True,
                 )
 
+        if results:
+            self.update_ticker_cache(results)
         return results

@@ -57,6 +57,7 @@ class OpenPositionItem {
     required this.currentPrice,
     required this.marketValueQuote,
     required this.unrealizedPnlQuote,
+    this.unrealizedPnlPct,
     this.stopLossPrice,
     this.takeProfitPrice,
     this.openedAt,
@@ -70,6 +71,7 @@ class OpenPositionItem {
   final String currentPrice;
   final String marketValueQuote;
   final String unrealizedPnlQuote;
+  final String? unrealizedPnlPct;
   final String? stopLossPrice;
   final String? takeProfitPrice;
   final DateTime? openedAt;
@@ -84,6 +86,7 @@ class OpenPositionItem {
       currentPrice: (json['current_price'] ?? '0').toString(),
       marketValueQuote: (json['market_value_quote'] ?? '0').toString(),
       unrealizedPnlQuote: (json['unrealized_pnl_quote'] ?? '0').toString(),
+      unrealizedPnlPct: _optDecimal(json['unrealized_pnl_pct']),
       stopLossPrice: _optDecimal(json['stop_loss_price']),
       takeProfitPrice: _optDecimal(json['take_profit_price']),
       openedAt: parseUtcDateTime(json['opened_at']),

@@ -18,7 +18,7 @@ abstract class TradingApiService {
     int? scannerMaxCandidates,
   });
   Future<BotConfig> setKillSwitch({required bool enabled, String? reason});
-  Future<PortfolioSummary> getPortfolio();
+  Future<PortfolioSummary> getPortfolio({bool refreshPrices = false});
   Future<PaginatedSignals> getSignals({
     int limit = 20,
     int offset = 0,
@@ -95,8 +95,11 @@ class HttpTradingApiService implements TradingApiService {
   }
 
   @override
-  Future<PortfolioSummary> getPortfolio() async {
-    final json = await _apiClient.getJson('/api/v1/portfolio');
+  Future<PortfolioSummary> getPortfolio({bool refreshPrices = false}) async {
+    final json = await _apiClient.getJson(
+      '/api/v1/portfolio',
+      queryParameters: refreshPrices ? const {'refresh_prices': 'true'} : null,
+    );
     return PortfolioSummary.fromJson(json);
   }
 

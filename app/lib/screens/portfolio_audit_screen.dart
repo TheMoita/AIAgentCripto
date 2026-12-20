@@ -81,7 +81,7 @@ class _PortfolioAuditScreenState extends State<PortfolioAuditScreen> {
           child: RefreshIndicator(
             color: PhantomColors.accent,
             backgroundColor: PhantomColors.surfaceElevated,
-            onRefresh: widget.controller.refreshAll,
+            onRefresh: () => widget.controller.refreshAll(refreshPrices: true),
             child: ListView(
               physics: const AlwaysScrollableScrollPhysics(),
               padding: const EdgeInsets.fromLTRB(
@@ -103,7 +103,8 @@ class _PortfolioAuditScreenState extends State<PortfolioAuditScreen> {
                 if (widget.controller.errorMessage != null) ...[
                   ErrorRetryView(
                     message: widget.controller.errorMessage!,
-                    onRetry: widget.controller.refreshAll,
+                    onRetry: () =>
+                        widget.controller.refreshAll(refreshPrices: true),
                     onOpenSettings: widget.controller.isAuthError
                         ? widget.onOpenSettings
                         : null,
