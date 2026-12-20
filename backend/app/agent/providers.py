@@ -31,6 +31,9 @@ SYSTEM_PROMPT = (
     '{"action":"BUY|SELL|HOLD","symbol":"BASE/QUOTE","timeframe":"4h","confidence":0.0..1.0,'
     '"stop_loss_pct":decimal|null,"take_profit_pct":decimal|null,"position_size_pct":decimal|null,'
     '"reasoning":"justificação concisa em Português de Portugal (pt-PT)"}. '
+    "All percentage fields MUST be positive decimal fractions (e.g. 0.03 for 3%, 0.07 for 7%, "
+    "never 3.0 or negative). For HOLD or SELL without SL/TP, set stop_loss_pct, take_profit_pct, "
+    "and position_size_pct to null (never 0). "
     "Keep all JSON keys, enum values (BUY, SELL, HOLD) and technical abbreviations "
     "(EMA20, EMA50, RSI, ATR) intact, and write the \"reasoning\" field concisely "
     "(maximum 1-2 short sentences, plain text without markdown or line breaks) in "
@@ -44,10 +47,32 @@ AGENT_SIGNAL_GEMINI_RESPONSE_SCHEMA: Dict[str, Any] = {
         "action": {"type": "STRING", "enum": ["BUY", "SELL", "HOLD"]},
         "symbol": {"type": "STRING"},
         "timeframe": {"type": "STRING"},
-        "confidence": {"type": "NUMBER"},
-        "stop_loss_pct": {"type": "NUMBER", "nullable": True},
-        "take_profit_pct": {"type": "NUMBER", "nullable": True},
-        "position_size_pct": {"type": "NUMBER", "nullable": True},
+        "confidence": {
+            "type": "NUMBER",
+            "minimum": 0.0,
+            "maximum": 1.0,
+            "description": "Confidence score in [0.0, 1.0].",
+        },
+        "stop_loss_pct": {
+            "type": "NUMBER",
+            "nullable": True,
+            "minimum": 0.0001,
+            "maximum": 0.9999,
+            "description": "Positive decimal fraction (e.g. 0.03 for 3%) in (0, 1) for BUY; null for HOLD or SELL.",
+        },
+        "take_profit_pct": {
+            "type": "NUMBER",
+            "nullable": True,
+            "minimum": 0.0001,
+            "description": "Positive decimal fraction (e.g. 0.07 for 7%) > 0 for BUY; null for HOLD or SELL.",
+        },
+        "position_size_pct": {
+            "type": "NUMBER",
+            "nullable": True,
+            "minimum": 0.0001,
+            "maximum": 1.0,
+            "description": "Positive decimal fraction (e.g. 0.05 for 5%) in (0, 1] for BUY; null for HOLD or full SELL.",
+        },
         "reasoning": {"type": "STRING"},
     },
     "required": [

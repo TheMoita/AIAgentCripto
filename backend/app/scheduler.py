@@ -8,6 +8,7 @@ from typing import Callable, Dict, List, Optional, Set
 
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 
 from app.agent.runner import AgentRunOutcome, TradingAgentRunner
@@ -22,6 +23,7 @@ from app.models import _normalize_symbol
 from app.services.hybrid_trigger import HybridTriggerDetector, HybridTriggerEvent
 from app.services.telegram_notifier import TelegramNotifier, notify_execution_result
 from app.services.trading_service import (
+    SignalPersistenceValidationError,
     expire_stale_signals,
     get_last_stop_loss_timestamps,
 )
@@ -578,6 +580,43 @@ class TradingScheduler:
                             reason=outcome.signal_reasoning or "",
                             hybrid_note=hybrid_note,
                         )
+                except (SignalPersistenceValidationError, IntegrityError) as exc:
+                    session.rollback()
+                    logger.warning(
+                        "Signal validation/persistence error for symbol=%s: %s",
+                        sym,
+                        exc,
+                    )
+                    run_row = AgentRunRow(
+                        symbol=sym,
+                        timeframe=target_timeframe,
+                        provider=self._agent_runner.provider_name,
+                        model_name=self._agent_runner.model_name,
+                        status="VALIDATION_ERROR",
+                        latency_ms=0,
+                        input_context_json={
+                            "symbol": sym,
+                            "timeframe": target_timeframe,
+                        },
+                        raw_output_text=None,
+                        error_message=f"Signal validation/persistence error: {exc}",
+                        signal_id=None,
+                        created_at=eval_now,
+                    )
+                    session.add(run_row)
+                    session.commit()
+                    outcomes.append(
+                        AgentRunOutcome(
+                            agent_run_id=run_row.id,
+                            symbol=sym,
+                            timeframe=target_timeframe,
+                            provider=run_row.provider,
+                            model_name=run_row.model_name,
+                            status=run_row.status,
+                            latency_ms=0,
+                            error_message=run_row.error_message,
+                        )
+                    )
                 except Exception as exc:
                     session.rollback()
                     run_row = AgentRunRow(
@@ -630,11 +669,20 @@ class TradingScheduler:
                         summary_lines.append(
                             f"{item.symbol} [{item.model_name}] ({code_label}): {detail_snippet}"
                         )
-                    context_label = (
-                        "Ciclo de Análise AI"
-                        if len(failed) == len(attempted)
-                        else f"Falha LLM ({len(failed)}/{len(attempted)} ativos)"
+                    has_provider_errors = any(
+                        item.status == "PROVIDER_ERROR" for item in failed
                     )
+                    has_validation_errors = any(
+                        item.status == "VALIDATION_ERROR" for item in failed
+                    )
+                    if has_validation_errors and not has_provider_errors:
+                        context_label = (
+                            f"Erro de Validação AI ({len(failed)}/{len(attempted)} ativos)"
+                        )
+                    elif len(failed) == len(attempted):
+                        context_label = "Ciclo de Análise AI"
+                    else:
+                        context_label = f"Falha LLM ({len(failed)}/{len(attempted)} ativos)"
                     self._notifier.notify_error(
                         context_label,
                         "\n".join(summary_lines),

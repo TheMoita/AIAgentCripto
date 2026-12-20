@@ -8,6 +8,7 @@ from typing import Any, Callable, Collection, Dict, FrozenSet, Optional, Set
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.agent.context import SafeContextCollector
@@ -19,7 +20,10 @@ from app.db.session import ensure_bot_config
 from app.execution.base import ExecutionResult, OpenPositionView
 from app.execution.paper_broker import PaperBroker
 from app.market_data import IndicatorSnapshot, MarketDataProvider, TickerQuote
-from app.services.trading_service import submit_paper_signal
+from app.services.trading_service import (
+    SignalPersistenceValidationError,
+    submit_paper_signal,
+)
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -406,18 +410,68 @@ class TradingAgentRunner:
             )
 
         trade_signal = parsed_output.to_trade_signal()
-        signal_row, _, execution_result, _ = submit_paper_signal(
-            session=session,
-            settings=self._settings,
-            broker=self._broker,
-            signal=trade_signal,
-            market_data=market_data,
-            ticker=ticker,
-            auto_execute=False,
-            model_name=llm_response.model_name,
-            now=eval_now,
-            allowed_symbols=allowed_symbols,
-        )
+        try:
+            signal_row, _, execution_result, _ = submit_paper_signal(
+                session=session,
+                settings=self._settings,
+                broker=self._broker,
+                signal=trade_signal,
+                market_data=market_data,
+                ticker=ticker,
+                auto_execute=False,
+                model_name=llm_response.model_name,
+                now=eval_now,
+                allowed_symbols=allowed_symbols,
+            )
+        except (SignalPersistenceValidationError, IntegrityError) as exc:
+            session.rollback()
+            logger.warning(
+                "Signal persistence validation error: symbol=%s model=%s action=%s "
+                "stop_loss_pct=%r take_profit_pct=%r position_size_pct=%r error=%s",
+                symbol,
+                llm_response.model_name,
+                trade_signal.action,
+                trade_signal.stop_loss_pct,
+                trade_signal.take_profit_pct,
+                trade_signal.position_size_pct,
+                exc,
+            )
+            run_row = AgentRunRow(
+                symbol=symbol,
+                timeframe=timeframe,
+                provider=llm_response.provider,
+                model_name=llm_response.model_name,
+                status="VALIDATION_ERROR",
+                latency_ms=max(
+                    llm_response.latency_ms,
+                    int((time.monotonic() - start) * 1000),
+                ),
+                input_context_json=input_context,
+                raw_output_text=llm_response.raw_text,
+                error_message=str(exc),
+                prompt_tokens=llm_response.prompt_tokens,
+                output_tokens=llm_response.output_tokens,
+                thoughts_tokens=llm_response.thoughts_tokens,
+                total_tokens=llm_response.total_tokens,
+                signal_id=None,
+                created_at=eval_now,
+            )
+            session.add(run_row)
+            session.flush()
+            return AgentRunOutcome(
+                agent_run_id=run_row.id,
+                symbol=symbol,
+                timeframe=timeframe,
+                provider=run_row.provider,
+                model_name=run_row.model_name,
+                status=run_row.status,
+                latency_ms=run_row.latency_ms,
+                prompt_tokens=run_row.prompt_tokens,
+                output_tokens=run_row.output_tokens,
+                thoughts_tokens=run_row.thoughts_tokens,
+                total_tokens=run_row.total_tokens,
+                error_message=run_row.error_message,
+            )
 
         run_row = AgentRunRow(
             symbol=symbol,

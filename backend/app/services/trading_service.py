@@ -2,10 +2,14 @@
 
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
+import logging
 from typing import Collection, Dict, Optional, Tuple
 
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+
+logger = logging.getLogger("uvicorn.error")
 
 from app.config import Settings
 from app.db.models import BotConfigRow, OrderRow, PaperPositionRow, SignalRow
@@ -54,6 +58,90 @@ class SignalExpiredError(SignalStateConflictError):
 
 class SignalPriceDriftError(SignalExpiredError):
     """Raised when market price drifted beyond max_approval_price_drift_pct."""
+
+
+class SignalPersistenceValidationError(ValueError):
+    """Raised when a signal violates any SQLite signals table CHECK constraint."""
+
+
+_VALID_SIGNAL_ACTIONS = ("BUY", "SELL", "HOLD")
+_VALID_TRADING_MODES = ("PAPER", "TESTNET", "LIVE")
+_VALID_RISK_STATUSES = ("PENDING", "APPROVED", "REJECTED")
+_VALID_SIGNAL_STATUSES = tuple(s.value for s in SignalStatus)
+
+
+def _validate_signal_row_constraints(signal_row: SignalRow) -> None:
+    """Mirror every CHECK constraint on the signals table before INSERT/flush."""
+    violations = []
+
+    if signal_row.action not in _VALID_SIGNAL_ACTIONS:
+        violations.append(f"action={signal_row.action!r} not in {_VALID_SIGNAL_ACTIONS}")
+    if signal_row.market_type != "SPOT":
+        violations.append(f"market_type={signal_row.market_type!r} != 'SPOT'")
+    if signal_row.trading_mode not in _VALID_TRADING_MODES:
+        violations.append(
+            f"trading_mode={signal_row.trading_mode!r} not in {_VALID_TRADING_MODES}"
+        )
+
+    conf = Decimal(signal_row.confidence) if signal_row.confidence is not None else None
+    if conf is None or not conf.is_finite() or conf < Decimal("0") or conf > Decimal("1"):
+        violations.append(f"confidence={signal_row.confidence!r} violates [0, 1]")
+
+    for col_name in (
+        "entry_price",
+        "reference_price",
+        "stop_loss_price",
+        "take_profit_price",
+        "requested_notional_quote",
+    ):
+        val = getattr(signal_row, col_name)
+        if val is not None:
+            dec = Decimal(val)
+            if not dec.is_finite() or dec <= Decimal("0"):
+                violations.append(f"{col_name}={val!r} violates > 0")
+
+    if signal_row.stop_loss_pct is not None:
+        sl = Decimal(signal_row.stop_loss_pct)
+        if not sl.is_finite() or sl <= Decimal("0") or sl >= Decimal("1"):
+            violations.append(
+                f"stop_loss_pct={signal_row.stop_loss_pct!r} violates (0, 1)"
+            )
+
+    if signal_row.take_profit_pct is not None:
+        tp = Decimal(signal_row.take_profit_pct)
+        if not tp.is_finite() or tp <= Decimal("0"):
+            violations.append(
+                f"take_profit_pct={signal_row.take_profit_pct!r} violates > 0"
+            )
+
+    if signal_row.requested_size_pct is not None:
+        sz = Decimal(signal_row.requested_size_pct)
+        if not sz.is_finite() or sz <= Decimal("0") or sz > Decimal("1"):
+            violations.append(
+                f"requested_size_pct={signal_row.requested_size_pct!r} violates (0, 1]"
+            )
+
+    if signal_row.risk_status not in _VALID_RISK_STATUSES:
+        violations.append(
+            f"risk_status={signal_row.risk_status!r} not in {_VALID_RISK_STATUSES}"
+        )
+    if signal_row.status not in _VALID_SIGNAL_STATUSES:
+        violations.append(
+            f"status={signal_row.status!r} not in {_VALID_SIGNAL_STATUSES}"
+        )
+
+    if violations:
+        detail = "; ".join(violations)
+        logger.warning(
+            "Pre-insert signals constraint check rejected symbol=%s action=%s model=%s: %s",
+            signal_row.symbol,
+            signal_row.action,
+            signal_row.model_name or "unknown",
+            detail,
+        )
+        raise SignalPersistenceValidationError(
+            f"Signal violates signals table CHECK constraints: {detail}"
+        )
 
 
 def expire_stale_signals(
@@ -375,8 +463,26 @@ def submit_paper_signal(
         status=SignalStatus.PENDING_RISK.value,
         risk_status="PENDING",
     )
-    session.add(signal_row)
-    session.flush()
+    _validate_signal_row_constraints(signal_row)
+    try:
+        session.add(signal_row)
+        session.flush()
+    except IntegrityError as exc:
+        session.rollback()
+        logger.warning(
+            "IntegrityError persisting signal symbol=%s action=%s model=%s stop_loss_pct=%r take_profit_pct=%r size_pct=%r confidence=%r: %s",
+            signal_row.symbol,
+            signal_row.action,
+            signal_row.model_name or "unknown",
+            signal_row.stop_loss_pct,
+            signal_row.take_profit_pct,
+            signal_row.requested_size_pct,
+            signal_row.confidence,
+            exc,
+        )
+        raise SignalPersistenceValidationError(
+            f"Database CHECK/integrity violation persisting signal for '{signal_row.symbol}': {exc}"
+        ) from exc
 
     tickers_map = {resolved_ticker.symbol: resolved_ticker} if resolved_ticker else {}
     portfolio = build_portfolio_state(session, broker, tickers=tickers_map)

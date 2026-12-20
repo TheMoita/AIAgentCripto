@@ -21,14 +21,21 @@ from app.agent.providers import (
     build_llm_provider,
 )
 from app.agent.runner import TradingAgentRunner
+from app.agent.schemas import parse_agent_output_json
 from app.config import Settings, load_settings
-from app.db.models import AgentRunRow
+from app.db.models import AgentRunRow, SignalRow
 from app.db.session import create_db_engine, create_session_factory, ensure_bot_config
 from app.execution.paper_broker import PaperBroker
 from app.market.scanner import DynamicMarketScanner, is_eligible_spot_usdt_symbol
-from app.market_data import MarketDataProvider
+from app.market_data import MarketDataProvider, TickerQuote
+from app.models import TradeSignal
 from app.scheduler import TradingScheduler, compute_next_analysis_wait_seconds
 from app.services.telegram_notifier import TelegramNotifier
+from app.services.trading_service import (
+    SignalPersistenceValidationError,
+    submit_paper_signal,
+)
+from pydantic import ValidationError
 from sqlalchemy import select
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
@@ -862,5 +869,339 @@ def test_dynamic_scanner_hygiene_excludes_nvda_stablecoins_and_leveraged_tokens(
             )
             assert selection.fallback_used is False
             assert set(selection.symbols) == {"BNB/USDT", "ETH/USDT", "SOL/USDT"}
+    finally:
+        engine.dispose()
+
+
+def test_signal_sanitization_and_check_constraints_never_raise_integrity_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_url = _setup_db(tmp_path, "signals_constraints.db", monkeypatch)
+    settings = _make_settings(db_url)
+    engine = create_db_engine(db_url)
+    SessionFactory = create_session_factory(engine)
+    broker = PaperBroker(session_factory=SessionFactory, settings=settings)
+    ticker = TickerQuote(
+        symbol="BTC/USDT",
+        bid=Decimal("50000"),
+        ask=Decimal("50000"),
+        last=Decimal("50000"),
+    )
+
+    try:
+        # 1. HOLD with 0, negative, and >1 percentages -> sanitized cleanly to None and stored in SQLite
+        hold_cases = [
+            {"stop_loss_pct": 0, "take_profit_pct": 0, "position_size_pct": 0},
+            {"stop_loss_pct": -0.03, "take_profit_pct": -0.05, "position_size_pct": -0.1},
+            {"stop_loss_pct": 3.0, "take_profit_pct": 0.0, "position_size_pct": 1.5},
+        ]
+        with SessionFactory() as session:
+            for extra in hold_cases:
+                parsed = parse_agent_output_json(
+                    json.dumps(
+                        {
+                            "action": "HOLD",
+                            "symbol": "BTC/USDT",
+                            "timeframe": "4h",
+                            "confidence": 0.55,
+                            "reasoning": "Consolidação neutra.",
+                            **extra,
+                        }
+                    ),
+                    expected_symbol="BTC/USDT",
+                    expected_timeframe="4h",
+                )
+                assert parsed.stop_loss_pct is None
+                assert parsed.take_profit_pct is None
+                assert parsed.position_size_pct is None
+                row, _, _, _ = submit_paper_signal(
+                    session=session,
+                    settings=settings,
+                    broker=broker,
+                    signal=parsed.to_trade_signal(),
+                    ticker=ticker,
+                )
+                assert row.stop_loss_pct is None
+            session.commit()
+
+        # 2. SELL with invalid SL/TP and size=0 -> sanitized cleanly to None and stored in SQLite
+        sell_parsed = parse_agent_output_json(
+            json.dumps(
+                {
+                    "action": "SELL",
+                    "symbol": "BTC/USDT",
+                    "timeframe": "4h",
+                    "confidence": 0.7,
+                    "stop_loss_pct": 0,
+                    "take_profit_pct": -0.02,
+                    "position_size_pct": 0,
+                    "reasoning": "Fechar posição Spot.",
+                }
+            ),
+            expected_symbol="BTC/USDT",
+            expected_timeframe="4h",
+        )
+        assert sell_parsed.stop_loss_pct is None
+        assert sell_parsed.take_profit_pct is None
+        assert sell_parsed.position_size_pct is None
+        with SessionFactory() as session:
+            sell_row, _, _, _ = submit_paper_signal(
+                session=session,
+                settings=settings,
+                broker=broker,
+                signal=sell_parsed.to_trade_signal(),
+                ticker=ticker,
+            )
+            session.commit()
+            assert sell_row.id is not None
+
+        # 3. BUY with negative decimal -0.03 -> normalized to positive 0.03
+        buy_neg = parse_agent_output_json(
+            json.dumps(
+                {
+                    "action": "BUY",
+                    "symbol": "BTC/USDT",
+                    "timeframe": "4h",
+                    "confidence": 0.8,
+                    "stop_loss_pct": -0.03,
+                    "take_profit_pct": 0.07,
+                    "position_size_pct": 0.05,
+                    "reasoning": "Sinal negativo normalizado.",
+                }
+            ),
+            expected_symbol="BTC/USDT",
+            expected_timeframe="4h",
+        )
+        assert buy_neg.stop_loss_pct == Decimal("0.03")
+
+        # 4. BUY with invalid stop_loss_pct / take_profit_pct / position_size_pct / confidence -> rejected before INSERT
+        invalid_buy_overrides = [
+            {"stop_loss_pct": 0, "take_profit_pct": 0.07, "position_size_pct": 0.05},
+            {"stop_loss_pct": 1.0, "take_profit_pct": 0.07, "position_size_pct": 0.05},
+            {"stop_loss_pct": 3.0, "take_profit_pct": 0.07, "position_size_pct": 0.05},
+            {"stop_loss_pct": None, "take_profit_pct": 0.07, "position_size_pct": 0.05},
+            {"stop_loss_pct": 0.03, "take_profit_pct": 0, "position_size_pct": 0.05},
+            {"stop_loss_pct": 0.03, "take_profit_pct": 0.07, "position_size_pct": 0},
+            {"stop_loss_pct": 0.03, "take_profit_pct": 0.07, "position_size_pct": 1.5},
+            {
+                "stop_loss_pct": 0.03,
+                "take_profit_pct": 0.07,
+                "position_size_pct": 0.05,
+                "confidence": 1.2,
+            },
+        ]
+        for extra in invalid_buy_overrides:
+            payload = {
+                "action": "BUY",
+                "symbol": "BTC/USDT",
+                "timeframe": "4h",
+                "confidence": 0.8,
+                "reasoning": "Teste limite.",
+                **extra,
+            }
+            with pytest.raises((ValidationError, ValueError)):
+                parse_agent_output_json(
+                    json.dumps(payload),
+                    expected_symbol="BTC/USDT",
+                    expected_timeframe="4h",
+                )
+
+        # 5. Pre-insert DB constraint guard catches illegal TradeSignal constructed directly
+        illegal_signals = [
+            TradeSignal(
+                symbol="BTC/USDT",
+                action="HOLD",
+                timeframe="4h",
+                confidence=Decimal("0.6"),
+                stop_loss_pct=Decimal("0"),
+                rationale="Direct zero SL",
+            ),
+            TradeSignal(
+                symbol="BTC/USDT",
+                action="HOLD",
+                timeframe="4h",
+                confidence=Decimal("0.6"),
+                take_profit_pct=Decimal("-0.1"),
+                rationale="Direct negative TP",
+            ),
+            TradeSignal(
+                symbol="BTC/USDT",
+                action="HOLD",
+                timeframe="4h",
+                confidence=Decimal("0.6"),
+                position_size_pct=Decimal("1.5"),
+                rationale="Direct oversized size_pct",
+            ),
+            TradeSignal(
+                symbol="BTC/USDT",
+                action="HOLD",
+                timeframe="4h",
+                confidence=Decimal("0.6"),
+                position_size_quote=Decimal("-50"),
+                rationale="Direct negative notional",
+            ),
+            TradeSignal(
+                symbol="BTC/USDT",
+                action="HOLD",
+                timeframe="4h",
+                confidence=Decimal("0.6"),
+                entry_price=Decimal("-1"),
+                rationale="Direct negative entry_price",
+            ),
+        ]
+        with SessionFactory() as session:
+            for bad_sig in illegal_signals:
+                with pytest.raises(SignalPersistenceValidationError):
+                    submit_paper_signal(
+                        session=session,
+                        settings=settings,
+                        broker=broker,
+                        signal=bad_sig,
+                        ticker=ticker,
+                    )
+            # Session remains clean and usable after rejections!
+            valid_row, _, _, _ = submit_paper_signal(
+                session=session,
+                settings=settings,
+                broker=broker,
+                signal=TradeSignal(
+                    symbol="BTC/USDT",
+                    action="HOLD",
+                    timeframe="4h",
+                    confidence=Decimal("0.6"),
+                    rationale="Valid HOLD after rejections.",
+                ),
+                ticker=ticker,
+            )
+            session.commit()
+            assert valid_row.id is not None
+    finally:
+        engine.dispose()
+
+
+def test_invalid_stop_loss_pct_triggers_validation_retry_failover_not_provider_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_url = _setup_db(tmp_path, "invalid_sl_failover.db", monkeypatch)
+    settings = _make_settings(
+        db_url,
+        pair_whitelist=frozenset({"BTC/USDT", "ETH/USDT"}),
+        llm_model="gemini-4-hydrogen",
+        llm_fallback_models=("gemini-3.5-flash-lite",),
+        llm_symbol_delay_seconds=0.0,
+    )
+    engine = create_db_engine(db_url)
+    SessionFactory = create_session_factory(engine)
+    with SessionFactory() as session:
+        cfg = ensure_bot_config(session, settings)
+        cfg.pair_whitelist = ["BTC/USDT", "ETH/USDT"]
+        session.commit()
+    broker = PaperBroker(session_factory=SessionFactory, settings=settings)
+    market_data = MarketDataProvider(
+        exchange_id="binance",
+        whitelist_symbols=settings.pair_whitelist,
+        exchange_client=_StubExchange(
+            {"BTC/USDT": Decimal("50000"), "ETH/USDT": Decimal("3000")}
+        ),
+    )
+
+    telegram_messages: List[str] = []
+    notifier = TelegramNotifier(
+        enabled=True,
+        bot_token="12345:TG-SECRET",
+        chat_id="999",
+        http_client=httpx.Client(
+            transport=httpx.MockTransport(
+                lambda req: (
+                    telegram_messages.append(json.loads(req.content.decode("utf-8"))["text"])
+                    or httpx.Response(200, json={"ok": True})
+                )
+            )
+        ),
+    )
+
+    # BTC/USDT: gemini-4-hydrogen returns invalid BUY stop_loss_pct=3.0 (percentage instead of decimal)
+    # -> retries & fails over to gemini-3.5-flash-lite -> SUCCESS with zero Telegram alert.
+    # ETH/USDT: BOTH models return invalid stop_loss_pct=0 -> VALIDATION_ERROR (never PROVIDER_ERROR).
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        sym = json.loads(body["contents"][0]["parts"][0]["text"])["symbol"]
+        if sym == "BTC/USDT":
+            if "gemini-4-hydrogen" in request.url.path:
+                payload = {
+                    "action": "BUY",
+                    "symbol": "BTC/USDT",
+                    "timeframe": "4h",
+                    "confidence": 0.8,
+                    "stop_loss_pct": 3.0,
+                    "take_profit_pct": 7.0,
+                    "position_size_pct": 0.05,
+                    "reasoning": "Escala percentual errada.",
+                }
+                return httpx.Response(
+                    200,
+                    request=request,
+                    json={"candidates": [{"content": {"parts": [{"text": json.dumps(payload)}]}}]},
+                )
+            return _ok_gemini_json(request, "BTC/USDT")
+
+        bad_eth = {
+            "action": "BUY",
+            "symbol": "ETH/USDT",
+            "timeframe": "4h",
+            "confidence": 0.8,
+            "stop_loss_pct": 0,
+            "take_profit_pct": 0.06,
+            "position_size_pct": 0.05,
+            "reasoning": "SL zero inválido.",
+        }
+        return httpx.Response(
+            200,
+            request=request,
+            json={"candidates": [{"content": {"parts": [{"text": json.dumps(bad_eth)}]}}]},
+        )
+
+    provider = GeminiLLMProvider(
+        api_key="secret",
+        model_name="gemini-4-hydrogen",
+        fallback_models=("gemini-3.5-flash-lite",),
+        retry_delays=(1.0,),
+        retry_jitter_max_seconds=0.0,
+        sleep_fn=lambda _: None,
+        transport=httpx.MockTransport(handler),
+    )
+    runner = TradingAgentRunner(
+        settings=settings,
+        broker=broker,
+        llm_provider=provider,
+        context_collector=SafeContextCollector(provider=_NullContextProvider()),
+        sleep_fn=lambda _: None,
+    )
+    scheduler = TradingScheduler(
+        settings=settings,
+        session_factory=SessionFactory,
+        broker=broker,
+        market_data=market_data,
+        agent_runner=runner,
+        notifier=notifier,
+    )
+
+    try:
+        res = scheduler.run_analysis_cycle()
+        by_sym = {item.symbol: item for item in res.items}
+
+        assert by_sym["BTC/USDT"].status == "SUCCESS"
+        assert by_sym["BTC/USDT"].model_name == "gemini-3.5-flash-lite"
+
+        assert by_sym["ETH/USDT"].status == "VALIDATION_ERROR"
+        assert "PROVIDER_ERROR" not in by_sym["ETH/USDT"].status
+        assert len(telegram_messages) == 1
+        assert "Erro de Validação AI (1/2 ativos)" in telegram_messages[0]
+        assert "ETH/USDT" in telegram_messages[0]
+
+        with SessionFactory() as session:
+            sigs = session.scalars(select(SignalRow)).all()
+            assert len(sigs) == 1
+            assert sigs[0].symbol == "BTC/USDT"
     finally:
         engine.dispose()
