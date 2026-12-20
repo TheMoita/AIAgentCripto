@@ -19,6 +19,11 @@ abstract class TradingApiService {
   });
   Future<BotConfig> setKillSwitch({required bool enabled, String? reason});
   Future<PortfolioSummary> getPortfolio({bool refreshPrices = false});
+  Future<PnlCalendarData> getPnlCalendar({
+    required int year,
+    required int month,
+    required int tzOffsetMinutes,
+  });
   Future<PaginatedSignals> getSignals({
     int limit = 20,
     int offset = 0,
@@ -101,6 +106,23 @@ class HttpTradingApiService implements TradingApiService {
       queryParameters: refreshPrices ? const {'refresh_prices': 'true'} : null,
     );
     return PortfolioSummary.fromJson(json);
+  }
+
+  @override
+  Future<PnlCalendarData> getPnlCalendar({
+    required int year,
+    required int month,
+    required int tzOffsetMinutes,
+  }) async {
+    final json = await _apiClient.getJson(
+      '/api/v1/portfolio/pnl-calendar',
+      queryParameters: {
+        'year': year.toString(),
+        'month': month.toString(),
+        'tz_offset_minutes': tzOffsetMinutes.toString(),
+      },
+    );
+    return PnlCalendarData.fromJson(json);
   }
 
   @override

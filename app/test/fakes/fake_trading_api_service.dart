@@ -6,12 +6,14 @@ class FakeTradingApiService implements TradingApiService {
     HealthStatus? initialHealth,
     BotConfig? initialConfig,
     PortfolioSummary? initialPortfolio,
+    Map<String, PnlCalendarData>? calendarByMonth,
     List<SignalItem>? initialSignals,
     List<OrderItem>? initialOrders,
     List<AgentRunItem>? initialAgentRuns,
   })  : health = initialHealth ?? defaultHealth(),
         botConfig = initialConfig ?? defaultBotConfig(),
         portfolio = initialPortfolio ?? defaultPortfolio(),
+        calendarByMonth = calendarByMonth ?? <String, PnlCalendarData>{},
         signals = initialSignals ?? defaultSignals(),
         orders = initialOrders ?? defaultOrders(),
         agentRuns = initialAgentRuns ?? defaultAgentRuns();
@@ -19,6 +21,7 @@ class FakeTradingApiService implements TradingApiService {
   HealthStatus health;
   BotConfig botConfig;
   PortfolioSummary portfolio;
+  Map<String, PnlCalendarData> calendarByMonth;
   List<SignalItem> signals;
   List<OrderItem> orders;
   List<AgentRunItem> agentRuns;
@@ -33,6 +36,9 @@ class FakeTradingApiService implements TradingApiService {
   bool? lastKillSwitchValue;
   bool? lastPortfolioRefreshPrices;
   int portfolioRefreshCalls = 0;
+  int? lastCalendarYear;
+  int? lastCalendarMonth;
+  int? lastCalendarTzOffsetMinutes;
   String? lastApprovedSignalId;
   String? lastRejectedSignalId;
 
@@ -317,6 +323,20 @@ class FakeTradingApiService implements TradingApiService {
       throw portfolioError!;
     }
     return portfolio;
+  }
+
+  @override
+  Future<PnlCalendarData> getPnlCalendar({
+    required int year,
+    required int month,
+    required int tzOffsetMinutes,
+  }) async {
+    calls.add('getPnlCalendar:$year-$month');
+    lastCalendarYear = year;
+    lastCalendarMonth = month;
+    lastCalendarTzOffsetMinutes = tzOffsetMinutes;
+    final key = '$year-${month.toString().padLeft(2, '0')}';
+    return calendarByMonth[key] ?? PnlCalendarData.empty(year, month);
   }
 
   @override

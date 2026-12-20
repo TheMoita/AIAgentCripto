@@ -37,6 +37,7 @@ from app.services.trading_service import (
     SignalStateConflictError,
     approve_signal,
     bot_config_to_risk_config,
+    build_monthly_pnl_calendar,
     reject_signal,
     submit_paper_signal,
 )
@@ -143,6 +144,42 @@ class PortfolioResponse(BaseModel):
     balance: BalanceSnapshot
     open_positions: List[OpenPositionView]
     latest_snapshot: Optional[SnapshotView] = None
+
+
+class CalendarTradeView(BaseModel):
+    """Lightweight closed trade entry inside a daily P&L calendar bucket."""
+
+    symbol: str
+    realized_pnl_quote: Decimal
+    realized_pnl_pct: Decimal
+    exit_reason: str
+    closed_at: UtcDateTime
+
+
+class CalendarDaySummaryView(BaseModel):
+    """Aggregated realized P&L summary for one local calendar day."""
+
+    date: str
+    realized_pnl_quote: Decimal
+    trade_count: int
+    win_count: int
+    loss_count: int
+    trades: List[CalendarTradeView]
+
+
+class PnlCalendarResponse(BaseModel):
+    """Monthly realized P&L calendar aggregation response."""
+
+    year: int
+    month: int
+    total_pnl_quote: Decimal
+    total_trades: int
+    win_count: int
+    loss_count: int
+    win_rate_pct: Decimal
+    green_days: int
+    red_days: int
+    days: List[CalendarDaySummaryView]
 
 
 class SignalView(BaseModel):
@@ -707,6 +744,26 @@ def create_app(
                 open_positions=positions,
                 latest_snapshot=snapshot_view,
             )
+
+    @fastapi_app.get(
+        "/api/v1/portfolio/pnl-calendar",
+        response_model=PnlCalendarResponse,
+        dependencies=[Depends(require_api_auth)],
+    )
+    def get_portfolio_pnl_calendar(
+        year: Optional[int] = Query(default=None, ge=2000, le=2100),
+        month: Optional[int] = Query(default=None, ge=1, le=12),
+        tz_offset_minutes: int = Query(default=0, ge=-720, le=840),
+    ) -> PnlCalendarResponse:
+        with session_factory() as session:
+            payload = build_monthly_pnl_calendar(
+                session=session,
+                year=year,
+                month=month,
+                tz_offset_minutes=tz_offset_minutes,
+            )
+            session.commit()
+            return PnlCalendarResponse(**payload)
 
     @fastapi_app.get(
         "/api/v1/signals",

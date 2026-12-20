@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../core/theme/phantom_theme.dart';
 import '../state/app_controller.dart';
 import '../widgets/floating_nav_island.dart';
+import 'calendar_screen.dart';
 import 'dashboard_screen.dart';
 import 'portfolio_audit_screen.dart';
 import 'settings_screen.dart';
@@ -30,7 +31,7 @@ class _HomeShellState extends State<HomeShell> {
 
   void _openSettings() {
     setState(() {
-      _currentIndex = 3;
+      _currentIndex = 4;
     });
   }
 
@@ -59,6 +60,10 @@ class _HomeShellState extends State<HomeShell> {
                 _portfolioTab = tab;
               });
             },
+          ),
+          CalendarScreen(
+            controller: widget.controller,
+            onOpenSettings: _openSettings,
           ),
           SettingsScreen(controller: widget.controller),
         ];

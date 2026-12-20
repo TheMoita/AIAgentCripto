@@ -3,7 +3,7 @@
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 import logging
-from typing import Collection, Dict, Optional, Tuple
+from typing import Any, Collection, Dict, List, Optional, Tuple
 
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -704,3 +704,127 @@ def reject_signal(
     signal_row.decided_at = eval_now
     session.flush()
     return signal_row
+
+
+def build_monthly_pnl_calendar(
+    session: Session,
+    year: Optional[int] = None,
+    month: Optional[int] = None,
+    tz_offset_minutes: int = 0,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Aggregate realized P&L of CLOSED positions into daily local buckets for a month."""
+    offset = timedelta(minutes=int(tz_offset_minutes))
+    local_now = _ensure_utc(now or _utcnow()) + offset
+    target_year = int(year) if year is not None else local_now.year
+    target_month = int(month) if month is not None else local_now.month
+
+    month_start_naive_utc = datetime(target_year, target_month, 1, tzinfo=timezone.utc)
+    if target_month == 12:
+        month_end_naive_utc = datetime(target_year + 1, 1, 1, tzinfo=timezone.utc)
+    else:
+        month_end_naive_utc = datetime(target_year, target_month + 1, 1, tzinfo=timezone.utc)
+
+    # Query with a ±1 day buffer to handle any client timezone offset [-12h, +14h].
+    query_start = month_start_naive_utc - timedelta(days=1)
+    query_end = month_end_naive_utc + timedelta(days=1)
+
+    closed_rows = list(
+        session.scalars(
+            select(PaperPositionRow)
+            .where(
+                PaperPositionRow.status == "CLOSED",
+                PaperPositionRow.closed_at.is_not(None),
+                PaperPositionRow.closed_at >= query_start,
+                PaperPositionRow.closed_at < query_end,
+            )
+            .order_by(PaperPositionRow.closed_at.asc())
+        ).all()
+    )
+
+    by_day: Dict[str, List[Dict[str, Any]]] = {}
+    total_pnl = Decimal("0.00000000")
+    total_trades = 0
+    total_wins = 0
+    total_losses = 0
+
+    for row in closed_rows:
+        if row.closed_at is None:
+            continue
+        closed_utc = _ensure_utc(row.closed_at)
+        local_closed = closed_utc + offset
+        if local_closed.year != target_year or local_closed.month != target_month:
+            continue
+
+        pnl = (
+            _q8(Decimal(row.realized_pnl_quote))
+            if row.realized_pnl_quote is not None
+            else Decimal("0.00000000")
+        )
+        cost_basis = Decimal(row.cost_basis_quote)
+        pnl_pct = (
+            _q8((pnl / cost_basis) * Decimal("100"))
+            if cost_basis > Decimal("0")
+            else Decimal("0.00000000")
+        )
+
+        day_key = local_closed.strftime("%Y-%m-%d")
+        by_day.setdefault(day_key, []).append(
+            {
+                "symbol": row.symbol,
+                "realized_pnl_quote": pnl,
+                "realized_pnl_pct": pnl_pct,
+                "exit_reason": row.close_reason or "MANUAL",
+                "closed_at": closed_utc,
+            }
+        )
+        total_pnl = _q8(total_pnl + pnl)
+        total_trades += 1
+        if pnl > Decimal("0"):
+            total_wins += 1
+        elif pnl < Decimal("0"):
+            total_losses += 1
+
+    days_list: List[Dict[str, Any]] = []
+    green_days = 0
+    red_days = 0
+    for day_key in sorted(by_day.keys()):
+        trades = by_day[day_key]
+        day_pnl = _q8(
+            sum((t["realized_pnl_quote"] for t in trades), Decimal("0.00000000"))
+        )
+        day_wins = sum(1 for t in trades if t["realized_pnl_quote"] > Decimal("0"))
+        day_losses = sum(1 for t in trades if t["realized_pnl_quote"] < Decimal("0"))
+        if day_pnl > Decimal("0"):
+            green_days += 1
+        elif day_pnl < Decimal("0"):
+            red_days += 1
+        days_list.append(
+            {
+                "date": day_key,
+                "realized_pnl_quote": day_pnl,
+                "trade_count": len(trades),
+                "win_count": day_wins,
+                "loss_count": day_losses,
+                "trades": trades,
+            }
+        )
+
+    win_rate_pct = (
+        _q8((Decimal(total_wins) / Decimal(total_trades)) * Decimal("100"))
+        if total_trades > 0
+        else Decimal("0.00000000")
+    )
+
+    return {
+        "year": target_year,
+        "month": target_month,
+        "total_pnl_quote": total_pnl,
+        "total_trades": total_trades,
+        "win_count": total_wins,
+        "loss_count": total_losses,
+        "win_rate_pct": win_rate_pct,
+        "green_days": green_days,
+        "red_days": red_days,
+        "days": days_list,
+    }

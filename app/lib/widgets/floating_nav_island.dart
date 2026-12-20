@@ -47,6 +47,11 @@ class FloatingNavIsland extends StatelessWidget {
       label: 'Portfólio',
     ),
     _NavItemSpec(
+      key: Key('nav_tab_calendar'),
+      icon: Icons.calendar_month_rounded,
+      label: 'Calendário',
+    ),
+    _NavItemSpec(
       key: Key('nav_tab_settings'),
       icon: Icons.tune_rounded,
       label: 'Definições',
@@ -58,7 +63,7 @@ class FloatingNavIsland extends StatelessWidget {
     return SafeArea(
       top: false,
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+        padding: const EdgeInsets.fromLTRB(10, 0, 10, 12),
         child: DecoratedBox(
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(32),
@@ -75,38 +80,40 @@ class FloatingNavIsland extends StatelessWidget {
             child: BackdropFilter(
               filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
               child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 6),
                 decoration: BoxDecoration(
                   color: PhantomColors.islandBackground.withValues(alpha: 0.88),
                   borderRadius: BorderRadius.circular(32),
                   border: Border.all(color: PhantomColors.islandBorder),
                 ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: List.generate(_items.length, (index) {
-                    final item = _items[index];
-                    final isSelected = index == selectedIndex;
-                    final showPendingBadge =
-                        index == 1 && pendingSignalsCount > 0;
-                    final showCycleDot = index == 0 && cycleRunning;
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: List.generate(_items.length, (index) {
+                      final item = _items[index];
+                      final isSelected = index == selectedIndex;
+                      final showPendingBadge =
+                          index == 1 && pendingSignalsCount > 0;
+                      final showCycleDot = index == 0 && cycleRunning;
 
-                    return Semantics(
-                      label: item.label,
-                      button: true,
-                      selected: isSelected,
-                      child: Tooltip(
-                        message: item.label,
-                        child: InkWell(
-                          key: item.key,
-                          borderRadius: BorderRadius.circular(24),
-                          onTap: () => onSelected(index),
-                          child: AnimatedContainer(
-                            duration: const Duration(milliseconds: 220),
-                            curve: Curves.easeOutCubic,
-                            padding: EdgeInsets.symmetric(
-                              horizontal: isSelected ? 12 : 10,
-                              vertical: 9,
-                            ),
+                      return Semantics(
+                        label: item.label,
+                        button: true,
+                        selected: isSelected,
+                        child: Tooltip(
+                          message: item.label,
+                          child: InkWell(
+                            key: item.key,
+                            borderRadius: BorderRadius.circular(24),
+                            onTap: () => onSelected(index),
+                            child: AnimatedContainer(
+                              duration: const Duration(milliseconds: 220),
+                              curve: Curves.easeOutCubic,
+                              padding: EdgeInsets.symmetric(
+                                horizontal: isSelected ? 10 : 8,
+                                vertical: 9,
+                              ),
                             decoration: BoxDecoration(
                               color: isSelected
                                   ? PhantomColors.accent.withValues(alpha: 0.18)
@@ -186,6 +193,7 @@ class FloatingNavIsland extends StatelessWidget {
                       ),
                     );
                   }),
+                ),
                 ),
               ),
             ),

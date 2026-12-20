@@ -39,8 +39,14 @@ class AppController extends ChangeNotifier {
     required this._apiService,
     AppUpdateService? updateService,
     Duration cyclePollInterval = const Duration(seconds: 3),
+    DateTime Function()? clock,
   })  : _updateService = updateService ?? GitHubAppUpdateService(),
-        _pollInterval = cyclePollInterval;
+        _pollInterval = cyclePollInterval,
+        _clock = clock ?? DateTime.now {
+    final initialNow = _clock();
+    _calendarYear = initialNow.year;
+    _calendarMonth = initialNow.month;
+  }
 
   static const int _pageSize = 20;
 
@@ -48,6 +54,7 @@ class AppController extends ChangeNotifier {
   final TradingApiService _apiService;
   final AppUpdateService _updateService;
   final Duration _pollInterval;
+  final DateTime Function() _clock;
 
   Timer? _cyclePollTimer;
   bool _isPollingCycle = false;
@@ -68,6 +75,29 @@ class AppController extends ChangeNotifier {
 
   PortfolioSummary? _portfolio;
   PortfolioSummary? get portfolio => _portfolio;
+
+  late int _calendarYear;
+  int get calendarYear => _calendarYear;
+
+  late int _calendarMonth;
+  int get calendarMonth => _calendarMonth;
+
+  PnlCalendarData? _pnlCalendar;
+  PnlCalendarData? get pnlCalendar => _pnlCalendar;
+
+  bool _isLoadingCalendar = false;
+  bool get isLoadingCalendar => _isLoadingCalendar;
+
+  String? _calendarErrorMessage;
+  String? get calendarErrorMessage => _calendarErrorMessage;
+
+  DateTime get currentLocalDate => _clock();
+
+  bool get canGoToNextCalendarMonth {
+    final now = _clock();
+    return _calendarYear < now.year ||
+        (_calendarYear == now.year && _calendarMonth < now.month);
+  }
 
   List<SignalItem> _pendingSignals = const [];
   List<SignalItem> get pendingSignals => _pendingSignals;
@@ -187,6 +217,7 @@ class AppController extends ChangeNotifier {
         return;
       }
 
+      final tzOffset = _clock().timeZoneOffset.inMinutes;
       final results = await Future.wait<dynamic>([
         _apiService.getConfig(),
         _apiService.getPortfolio(refreshPrices: refreshPrices),
@@ -202,6 +233,11 @@ class AppController extends ChangeNotifier {
         ),
         _apiService.getOrders(limit: _pageSize, offset: 0),
         _apiService.getAgentRuns(limit: _pageSize, offset: 0),
+        _apiService.getPnlCalendar(
+          year: _calendarYear,
+          month: _calendarMonth,
+          tzOffsetMinutes: tzOffset,
+        ),
       ]);
 
       _botConfig = results[0] as BotConfig;
@@ -214,6 +250,8 @@ class AppController extends ChangeNotifier {
       final runsPage = results[5] as PaginatedAgentRuns;
       _agentRuns = runsPage.items;
       _agentRunsTotal = runsPage.total;
+      _pnlCalendar = results[6] as PnlCalendarData;
+      _calendarErrorMessage = null;
       _syncCycleRunning(
         healthResult.cycleRunning || (_botConfig?.cycleRunning ?? false),
       );
@@ -226,6 +264,64 @@ class AppController extends ChangeNotifier {
       _isRefreshing = false;
       notifyListeners();
     }
+  }
+
+  Future<void> loadPnlCalendar({int? year, int? month}) async {
+    final targetYear = year ?? _calendarYear;
+    final targetMonth = month ?? _calendarMonth;
+    _calendarYear = targetYear;
+    _calendarMonth = targetMonth;
+    _isLoadingCalendar = true;
+    _calendarErrorMessage = null;
+    notifyListeners();
+
+    if (!_connection.hasToken) {
+      _isLoadingCalendar = false;
+      notifyListeners();
+      return;
+    }
+
+    try {
+      final data = await _apiService.getPnlCalendar(
+        year: targetYear,
+        month: targetMonth,
+        tzOffsetMinutes: _clock().timeZoneOffset.inMinutes,
+      );
+      if (_calendarYear == targetYear && _calendarMonth == targetMonth) {
+        _pnlCalendar = data;
+      }
+    } on UnauthorizedException catch (exc) {
+      _isAuthError = true;
+      _calendarErrorMessage = exc.message;
+    } on ApiException catch (exc) {
+      _calendarErrorMessage = exc.message;
+    } finally {
+      _isLoadingCalendar = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> goToPreviousCalendarMonth() {
+    var year = _calendarYear;
+    var month = _calendarMonth - 1;
+    if (month < 1) {
+      month = 12;
+      year -= 1;
+    }
+    return loadPnlCalendar(year: year, month: month);
+  }
+
+  Future<void> goToNextCalendarMonth() {
+    if (!canGoToNextCalendarMonth) {
+      return Future.value();
+    }
+    var year = _calendarYear;
+    var month = _calendarMonth + 1;
+    if (month > 12) {
+      month = 1;
+      year += 1;
+    }
+    return loadPnlCalendar(year: year, month: month);
   }
 
   Future<void> setSignalFilter(SignalHistoryFilter filter) async {

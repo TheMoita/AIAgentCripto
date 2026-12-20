@@ -12,7 +12,7 @@ import 'fakes/fake_trading_api_service.dart';
 
 void main() {
   testWidgets(
-    'All 4 tabs and 3 portfolio segments render without overflow at 360x800',
+    'All 5 tabs and 3 portfolio segments render without overflow at 360x800',
     (WidgetTester tester) async {
       final previousOnError = FlutterError.onError;
       final capturedErrors = <FlutterErrorDetails>[];
@@ -109,7 +109,13 @@ void main() {
       expect(find.text('VALIDATION_ERROR'), findsOneWidget);
       expect(find.text('1.4k tok'), findsOneWidget);
 
-      // Tab 4: Definições
+      // Tab 4: Calendário
+      await tester.tap(find.byKey(const Key('nav_tab_calendar')));
+      await tester.pumpAndSettle();
+      expect(find.text('P&L do Mês'), findsOneWidget);
+      expect(find.text('Resumo do Mês'), findsOneWidget);
+
+      // Tab 5: Definições
       await tester.tap(find.byKey(const Key('nav_tab_settings')));
       await tester.pumpAndSettle();
       expect(find.text('Testar Ligação'), findsOneWidget);

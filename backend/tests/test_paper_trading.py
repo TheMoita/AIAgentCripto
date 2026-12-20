@@ -718,3 +718,140 @@ def test_portfolio_live_prices_refresh_cache_and_graceful_fallback(
     assert Decimal(
         cold_resp.json()["open_positions"][0]["current_price"]
     ) == Decimal("53000")
+
+
+def test_pnl_calendar_endpoint_aggregation_timezone_and_empty_month(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_url = _setup_db(tmp_path, "pnl_calendar.db", monkeypatch)
+    settings = _make_settings(db_url)
+    app = create_app(settings=settings)
+    client = TestClient(app)
+    headers = {"Authorization": f"Bearer {AUTH_TOKEN}"}
+
+    session_factory = app.state.session_factory
+    with session_factory() as session:
+        # 2026-12-05: 2 trades -> +15.00 and +4.31 => green day (+19.31)
+        session.add(
+            PaperPositionRow(
+                symbol="BTC/USDT",
+                status="CLOSED",
+                quantity=Decimal("0.002"),
+                entry_price=Decimal("50000"),
+                cost_basis_quote=Decimal("100.00000000"),
+                close_reason="TAKE_PROFIT",
+                exit_price=Decimal("57500"),
+                realized_pnl_quote=Decimal("15.00000000"),
+                opened_at=datetime(2026, 12, 4, 10, 0, tzinfo=timezone.utc),
+                closed_at=datetime(2026, 12, 5, 11, 30, tzinfo=timezone.utc),
+            )
+        )
+        session.add(
+            PaperPositionRow(
+                symbol="ETH/USDT",
+                status="CLOSED",
+                quantity=Decimal("0.05"),
+                entry_price=Decimal("2000"),
+                cost_basis_quote=Decimal("100.00000000"),
+                close_reason="SIGNAL",
+                exit_price=Decimal("2086.2"),
+                realized_pnl_quote=Decimal("4.31000000"),
+                opened_at=datetime(2026, 12, 5, 8, 0, tzinfo=timezone.utc),
+                closed_at=datetime(2026, 12, 5, 16, 45, tzinfo=timezone.utc),
+            )
+        )
+        # 2026-12-08: 1 losing trade -> -9.86 => red day
+        session.add(
+            PaperPositionRow(
+                symbol="SOL/USDT",
+                status="CLOSED",
+                quantity=Decimal("1"),
+                entry_price=Decimal("150"),
+                cost_basis_quote=Decimal("150.00000000"),
+                close_reason="STOP_LOSS",
+                exit_price=Decimal("140.14"),
+                realized_pnl_quote=Decimal("-9.86000000"),
+                opened_at=datetime(2026, 12, 7, 14, 0, tzinfo=timezone.utc),
+                closed_at=datetime(2026, 12, 8, 9, 15, tzinfo=timezone.utc),
+            )
+        )
+        # Boundary trade: 2026-11-30 23:30 UTC -> Nov in UTC (offset=0), Dec 1 in UTC+1 (offset=60)!
+        session.add(
+            PaperPositionRow(
+                symbol="BNB/USDT",
+                status="CLOSED",
+                quantity=Decimal("0.2"),
+                entry_price=Decimal("500"),
+                cost_basis_quote=Decimal("100.00000000"),
+                close_reason="TAKE_PROFIT",
+                exit_price=Decimal("530"),
+                realized_pnl_quote=Decimal("6.00000000"),
+                opened_at=datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc),
+                closed_at=datetime(2026, 11, 30, 23, 30, tzinfo=timezone.utc),
+            )
+        )
+        # OPEN position must NEVER be included
+        session.add(
+            PaperPositionRow(
+                symbol="AVAX/USDT",
+                status="OPEN",
+                quantity=Decimal("3"),
+                entry_price=Decimal("30"),
+                cost_basis_quote=Decimal("90.00000000"),
+                opened_at=datetime(2026, 12, 10, 10, 0, tzinfo=timezone.utc),
+            )
+        )
+        session.commit()
+
+    # Unauthorized request blocked
+    assert client.get("/api/v1/portfolio/pnl-calendar").status_code == 401
+
+    # UTC (tz_offset_minutes=0) for December 2026: only Dec 5 & Dec 8
+    dec_utc = client.get(
+        "/api/v1/portfolio/pnl-calendar?year=2026&month=12&tz_offset_minutes=0",
+        headers=headers,
+    )
+    assert dec_utc.status_code == 200
+    body = dec_utc.json()
+    assert body["year"] == 2026
+    assert body["month"] == 12
+    assert Decimal(body["total_pnl_quote"]) == Decimal("9.45000000")
+    assert body["total_trades"] == 3
+    assert body["win_count"] == 2
+    assert body["loss_count"] == 1
+    assert Decimal(body["win_rate_pct"]) == Decimal("66.66666667")
+    assert body["green_days"] == 1
+    assert body["red_days"] == 1
+    assert [d["date"] for d in body["days"]] == ["2026-12-05", "2026-12-08"]
+    assert body["days"][0]["trade_count"] == 2
+    assert Decimal(body["days"][0]["realized_pnl_quote"]) == Decimal("19.31000000")
+    assert len(body["days"][0]["trades"]) == 2
+    assert body["days"][0]["trades"][0]["exit_reason"] == "TAKE_PROFIT"
+    assert body["days"][0]["trades"][0]["closed_at"].endswith("Z")
+
+    # UTC+1 (tz_offset_minutes=60): 2026-11-30 23:30 UTC rolls into 2026-12-01!
+    dec_plus1 = client.get(
+        "/api/v1/portfolio/pnl-calendar?year=2026&month=12&tz_offset_minutes=60",
+        headers=headers,
+    )
+    assert dec_plus1.status_code == 200
+    b1 = dec_plus1.json()
+    assert b1["total_trades"] == 4
+    assert b1["green_days"] == 2
+    assert [d["date"] for d in b1["days"]] == ["2026-12-01", "2026-12-05", "2026-12-08"]
+    assert Decimal(b1["days"][0]["realized_pnl_quote"]) == Decimal("6.00000000")
+    assert Decimal(b1["total_pnl_quote"]) == Decimal("15.45000000")
+
+    # Empty month returns 200 with zeroes and empty days list
+    empty_resp = client.get(
+        "/api/v1/portfolio/pnl-calendar?year=2026&month=10&tz_offset_minutes=0",
+        headers=headers,
+    )
+    assert empty_resp.status_code == 200
+    eb = empty_resp.json()
+    assert eb["total_trades"] == 0
+    assert Decimal(eb["total_pnl_quote"]) == Decimal("0.00000000")
+    assert Decimal(eb["win_rate_pct"]) == Decimal("0.00000000")
+    assert eb["green_days"] == 0
+    assert eb["red_days"] == 0
+    assert eb["days"] == []
