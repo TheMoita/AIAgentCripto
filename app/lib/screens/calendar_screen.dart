@@ -402,68 +402,73 @@ class CalendarScreen extends StatelessWidget {
                         color: PhantomColors.textPrimary,
                       ),
                     ),
-                    const Spacer(),
-                    Container(
-                      decoration: BoxDecoration(
-                        color: PhantomColors.surface,
-                        borderRadius: BorderRadius.circular(14),
-                        border: Border.all(color: PhantomColors.subtleBorder),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          IconButton(
-                            key: const Key('calendar_prev_month'),
-                            icon: const Icon(Icons.chevron_left_rounded),
-                            iconSize: 20,
-                            visualDensity: VisualDensity.compact,
-                            constraints: const BoxConstraints(
-                              minWidth: 34,
-                              minHeight: 34,
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Align(
+                        alignment: Alignment.centerRight,
+                        child: FittedBox(
+                          fit: BoxFit.scaleDown,
+                          child: Container(
+                            decoration: BoxDecoration(
+                              color: PhantomColors.surface,
+                              borderRadius: BorderRadius.circular(14),
+                              border:
+                                  Border.all(color: PhantomColors.subtleBorder),
                             ),
-                            padding: EdgeInsets.zero,
-                            color: PhantomColors.textPrimary,
-                            onPressed: controller.goToPreviousCalendarMonth,
-                          ),
-                          ConstrainedBox(
-                            constraints: const BoxConstraints(maxWidth: 132),
-                            child: Padding(
-                              padding:
-                                  const EdgeInsets.symmetric(horizontal: 2),
-                              child: FittedBox(
-                                fit: BoxFit.scaleDown,
-                                child: Text(
-                                  _formatMonthTitle(year, month),
-                                  key: const Key('calendar_month_label'),
-                                  maxLines: 1,
-                                  style: const TextStyle(
-                                    fontSize: 13,
-                                    fontWeight: FontWeight.w700,
-                                    color: PhantomColors.textPrimary,
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                IconButton(
+                                  key: const Key('calendar_prev_month'),
+                                  icon: const Icon(Icons.chevron_left_rounded),
+                                  iconSize: 20,
+                                  visualDensity: VisualDensity.compact,
+                                  constraints: const BoxConstraints(
+                                    minWidth: 30,
+                                    minHeight: 32,
+                                  ),
+                                  padding: EdgeInsets.zero,
+                                  color: PhantomColors.textPrimary,
+                                  onPressed:
+                                      controller.goToPreviousCalendarMonth,
+                                ),
+                                Padding(
+                                  padding:
+                                      const EdgeInsets.symmetric(horizontal: 2),
+                                  child: Text(
+                                    _formatMonthTitle(year, month),
+                                    key: const Key('calendar_month_label'),
+                                    maxLines: 1,
+                                    softWrap: false,
+                                    style: const TextStyle(
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.w700,
+                                      color: PhantomColors.textPrimary,
+                                    ),
                                   ),
                                 ),
-                              ),
+                                IconButton(
+                                  key: const Key('calendar_next_month'),
+                                  icon: const Icon(Icons.chevron_right_rounded),
+                                  iconSize: 20,
+                                  visualDensity: VisualDensity.compact,
+                                  constraints: const BoxConstraints(
+                                    minWidth: 30,
+                                    minHeight: 32,
+                                  ),
+                                  padding: EdgeInsets.zero,
+                                  color: controller.canGoToNextCalendarMonth
+                                      ? PhantomColors.textPrimary
+                                      : PhantomColors.textSecondary
+                                          .withValues(alpha: 0.35),
+                                  onPressed: controller.canGoToNextCalendarMonth
+                                      ? controller.goToNextCalendarMonth
+                                      : null,
+                                ),
+                              ],
                             ),
                           ),
-                          IconButton(
-                            key: const Key('calendar_next_month'),
-                            icon: const Icon(Icons.chevron_right_rounded),
-                            iconSize: 20,
-                            visualDensity: VisualDensity.compact,
-                            constraints: const BoxConstraints(
-                              minWidth: 34,
-                              minHeight: 34,
-                            ),
-                            padding: EdgeInsets.zero,
-                            color: controller.canGoToNextCalendarMonth
-                                ? PhantomColors.textPrimary
-                                : PhantomColors.textSecondary
-                                    .withValues(alpha: 0.35),
-                            onPressed: controller.canGoToNextCalendarMonth
-                                ? controller.goToNextCalendarMonth
-                                : null,
-                          ),
-                        ],
+                        ),
                       ),
                     ),
                   ],
@@ -482,98 +487,100 @@ class CalendarScreen extends StatelessWidget {
                 ],
 
                 // Two Top Summary Cards Side by Side
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Expanded(
-                      child: Card(
-                        child: Padding(
-                          padding: const EdgeInsets.all(14),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            children: [
-                              const Text(
-                                'P&L do Mês',
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w600,
-                                  color: PhantomColors.textSecondary,
-                                ),
-                              ),
-                              const SizedBox(height: 6),
-                              FittedBox(
-                                fit: BoxFit.scaleDown,
-                                alignment: Alignment.centerLeft,
-                                child: Text(
-                                  _formatSignedDollar(
-                                    calendarData.totalPnlQuote,
-                                  ),
-                                  key: const Key('calendar_monthly_pnl'),
-                                  style: tabularStyle(
-                                    Theme.of(context).textTheme.headlineSmall,
-                                    fontSize: 22,
-                                    fontWeight: FontWeight.w800,
-                                    color: totalColor,
+                IntrinsicHeight(
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Expanded(
+                        child: Card(
+                          child: Padding(
+                            padding: const EdgeInsets.all(14),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                const Text(
+                                  'P&L do Mês',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w600,
+                                    color: PhantomColors.textSecondary,
                                   ),
                                 ),
-                              ),
-                            ],
+                                const SizedBox(height: 6),
+                                FittedBox(
+                                  fit: BoxFit.scaleDown,
+                                  alignment: Alignment.centerLeft,
+                                  child: Text(
+                                    _formatSignedDollar(
+                                      calendarData.totalPnlQuote,
+                                    ),
+                                    key: const Key('calendar_monthly_pnl'),
+                                    style: tabularStyle(
+                                      Theme.of(context).textTheme.headlineSmall,
+                                      fontSize: 22,
+                                      fontWeight: FontWeight.w800,
+                                      color: totalColor,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
                           ),
                         ),
                       ),
-                    ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Card(
-                        child: Padding(
-                          padding: const EdgeInsets.all(14),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              const Text(
-                                'Resumo do Mês',
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w600,
-                                  color: PhantomColors.textSecondary,
-                                ),
-                              ),
-                              const SizedBox(height: 6),
-                              FittedBox(
-                                fit: BoxFit.scaleDown,
-                                alignment: Alignment.centerLeft,
-                                child: Text(
-                                  '${calendarData.totalTrades} trades · ${formatDecimal(calendarData.winRatePct, minDecimals: 0, maxDecimals: 1)}% win',
-                                  style: tabularStyle(
-                                    Theme.of(context).textTheme.bodyMedium,
-                                    fontSize: 13.5,
-                                    fontWeight: FontWeight.w700,
-                                    color: PhantomColors.textPrimary,
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Card(
+                          child: Padding(
+                            padding: const EdgeInsets.all(14),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                const Text(
+                                  'Resumo do Mês',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w600,
+                                    color: PhantomColors.textSecondary,
                                   ),
                                 ),
-                              ),
-                              const SizedBox(height: 6),
-                              Wrap(
-                                spacing: 8,
-                                runSpacing: 4,
-                                children: [
-                                  _MiniDayCount(
-                                    color: PhantomColors.positive,
-                                    text: '${calendarData.greenDays} verdes',
+                                const SizedBox(height: 6),
+                                FittedBox(
+                                  fit: BoxFit.scaleDown,
+                                  alignment: Alignment.centerLeft,
+                                  child: Text(
+                                    '${calendarData.totalTrades} trades · ${formatUsdtFixed(calendarData.winRatePct, decimals: 1).replaceFirst(RegExp(r'\s+USDT$'), '')}% win',
+                                    style: tabularStyle(
+                                      Theme.of(context).textTheme.bodyMedium,
+                                      fontSize: 13.5,
+                                      fontWeight: FontWeight.w700,
+                                      color: PhantomColors.textPrimary,
+                                    ),
                                   ),
-                                  _MiniDayCount(
-                                    color: PhantomColors.negative,
-                                    text: '${calendarData.redDays} verm.',
-                                  ),
-                                ],
-                              ),
-                            ],
+                                ),
+                                const SizedBox(height: 6),
+                                Wrap(
+                                  spacing: 8,
+                                  runSpacing: 4,
+                                  children: [
+                                    _MiniDayCount(
+                                      color: PhantomColors.positive,
+                                      text: '${calendarData.greenDays} verdes',
+                                    ),
+                                    _MiniDayCount(
+                                      color: PhantomColors.negative,
+                                      text: '${calendarData.redDays} verm.',
+                                    ),
+                                  ],
+                                ),
+                              ],
+                            ),
                           ),
                         ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
                 const SizedBox(height: 14),
 

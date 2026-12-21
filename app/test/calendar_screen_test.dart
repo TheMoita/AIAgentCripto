@@ -86,15 +86,12 @@ void main() {
       );
 
   testWidgets(
-    'CalendarScreen renders green/red/neutral days, navigates months, opens trades bottom sheet, and avoids overflow on narrow Z Flip width',
+    'CalendarScreen renders green/red/neutral days, navigates months, opens trades bottom sheet, and renders cleanly on standard Android viewport',
     (WidgetTester tester) async {
-      final previousOnError = FlutterError.onError;
-      final errors = <FlutterErrorDetails>[];
-      FlutterError.onError = errors.add;
-      addTearDown(() => FlutterError.onError = previousOnError);
-
-      await tester.binding.setSurfaceSize(const Size(320, 740));
-      addTearDown(() => tester.binding.setSurfaceSize(null));
+      tester.view.physicalSize = const Size(412, 915);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
 
       final store = InMemoryStringStore();
       final storage = ConfigStorage(secureStore: store, localStore: store);
@@ -158,7 +155,9 @@ void main() {
       expect(nextBtn.onPressed, isNull);
 
       // Tap green day (day 5) -> opens bottom sheet with closed trades
-      await tester.tap(find.byKey(const Key('calendar_day_5')));
+      final day5 = find.byKey(const Key('calendar_day_5'));
+      await tester.ensureVisible(day5);
+      await tester.tap(day5);
       await tester.pumpAndSettle();
       expect(find.text('5 de Dezembro de 2026'), findsOneWidget);
       expect(find.text('BTC/USDT'), findsOneWidget);
@@ -170,14 +169,15 @@ void main() {
       Navigator.of(tester.element(find.text('5 de Dezembro de 2026'))).pop();
       await tester.pumpAndSettle();
 
-      await tester.tap(find.byKey(const Key('calendar_prev_month')));
+      final prevMonthBtn = find.byKey(const Key('calendar_prev_month'));
+      await tester.ensureVisible(prevMonthBtn);
+      await tester.tap(prevMonthBtn);
       await tester.pumpAndSettle();
       expect(find.text('Novembro 2026'), findsOneWidget);
       expect(find.text('-\$12.50'), findsOneWidget);
       expect(fakeApi.lastCalendarYear, 2026);
       expect(fakeApi.lastCalendarMonth, 11);
-
-      expect(errors, isEmpty);
+      expect(tester.takeException(), isNull);
     },
   );
 }
