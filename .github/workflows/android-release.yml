@@ -159,15 +159,6 @@ jobs:
               }
           }
 
-          beforeSettings { settings ->
-              settings.pluginManagement.repositories {
-                  maven {
-                      name = 'GoogleMavenCentralMirror'
-                      url = uri(googleMavenCentralMirror)
-                  }
-              }
-          }
-
           settingsEvaluated { settings ->
               settings.pluginManagement.repositories.all(rewriteCentralToMirror)
               settings.dependencyResolutionManagement.repositories.all(rewriteCentralToMirror)
@@ -175,12 +166,6 @@ jobs:
 
           allprojects {
               buildscript {
-                  repositories {
-                      maven {
-                          name = 'GoogleMavenCentralMirror'
-                          url = uri(googleMavenCentralMirror)
-                      }
-                  }
                   repositories.all(rewriteCentralToMirror)
               }
               repositories.all(rewriteCentralToMirror)
