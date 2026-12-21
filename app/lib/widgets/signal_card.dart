@@ -14,6 +14,29 @@ Color _actionColor(String action) {
   };
 }
 
+String _actionLabel(String action) {
+  return switch (action.toUpperCase()) {
+    'BUY' => 'Compra',
+    'SELL' => 'Venda',
+    'HOLD' => 'Manter',
+    _ => action,
+  };
+}
+
+String _statusLabel(String status) {
+  return switch (status.toUpperCase()) {
+    'PENDING_APPROVAL' => 'Pendente',
+    'PENDING_RISK' => 'Em análise',
+    'EXECUTED' => 'Executado',
+    'APPROVED' => 'Aprovado',
+    'BLOCKED_BY_RISK' => 'Bloqueado',
+    'REJECTED_BY_USER' => 'Rejeitado',
+    'EXECUTION_FAILED' => 'Falha',
+    'EXPIRED' => 'Expirado',
+    _ => status,
+  };
+}
+
 Color _statusColor(String status) {
   return switch (status) {
     'PENDING_APPROVAL' => PhantomColors.warning,
@@ -81,7 +104,10 @@ class PendingSignalCard extends StatelessWidget {
                           color: PhantomColors.textPrimary,
                         ),
                       ),
-                      StatusBadge(label: signal.action, color: actionColor),
+                      StatusBadge(
+                        label: _actionLabel(signal.action),
+                        color: actionColor,
+                      ),
                       StatusBadge(
                         label:
                             'Conf. ${formatPercent(signal.confidence, decimals: 0)}',
@@ -209,11 +235,16 @@ class HistorySignalCard extends StatelessWidget {
                         ),
                       ),
                       StatusBadge(
-                        label: isHold ? 'HOLD · Informativo' : signal.action,
+                        label: isHold
+                            ? 'Manter · Informativo'
+                            : _actionLabel(signal.action),
                         color: actionColor,
                       ),
                       if (!isHold)
-                        StatusBadge(label: signal.status, color: statusColor),
+                        StatusBadge(
+                          label: _statusLabel(signal.status),
+                          color: statusColor,
+                        ),
                       if (signal.timeframe != null)
                         StatusBadge(
                           label: signal.timeframe!,

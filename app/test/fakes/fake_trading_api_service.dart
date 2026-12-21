@@ -400,7 +400,10 @@ class FakeTradingApiService implements TradingApiService {
   }
 
   @override
-  Future<PortfolioSummary> getPortfolio({bool refreshPrices = false}) async {
+  Future<PortfolioSummary> getPortfolio({
+    bool refreshPrices = false,
+    int? tzOffsetMinutes,
+  }) async {
     calls.add('getPortfolio');
     lastPortfolioRefreshPrices = refreshPrices;
     if (refreshPrices) {

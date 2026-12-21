@@ -121,7 +121,7 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('Dezembro 2026'), findsOneWidget);
-      expect(find.text('+\$9.45'), findsOneWidget);
+      expect(find.text('+9.45 USDT'), findsOneWidget);
       expect(find.text('3 trades · 66.7% win'), findsOneWidget);
       expect(find.text('+19.31'), findsOneWidget);
       expect(find.text('-9.86'), findsOneWidget);
@@ -162,7 +162,7 @@ void main() {
       expect(find.text('5 de Dezembro de 2026'), findsOneWidget);
       expect(find.text('BTC/USDT'), findsOneWidget);
       expect(find.text('ETH/USDT'), findsOneWidget);
-      expect(find.text('TAKE_PROFIT'), findsOneWidget);
+      expect(find.text('Take Profit'), findsOneWidget);
       expect(find.text('+15.00 USDT'), findsOneWidget);
 
       // Dismiss bottom sheet and navigate to November 2026
@@ -174,7 +174,7 @@ void main() {
       await tester.tap(prevMonthBtn);
       await tester.pumpAndSettle();
       expect(find.text('Novembro 2026'), findsOneWidget);
-      expect(find.text('-\$12.50'), findsOneWidget);
+      expect(find.text('-12.50 USDT'), findsOneWidget);
       expect(fakeApi.lastCalendarYear, 2026);
       expect(fakeApi.lastCalendarMonth, 11);
       expect(tester.takeException(), isNull);

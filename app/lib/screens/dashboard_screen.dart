@@ -532,7 +532,7 @@ class DashboardScreen extends StatelessWidget {
                         ),
                       ),
                       child: Text(
-                        '${formatSignedUsdtFixed(unrealizedRaw)} (${_formatPnlPct(balance)})',
+                        'Em aberto: ${formatSignedUsdtFixed(unrealizedRaw)} (${_formatPnlPct(balance)})',
                         style: tabularStyle(
                           theme.textTheme.labelMedium,
                           fontSize: 12.5,
@@ -624,13 +624,13 @@ class DashboardScreen extends StatelessWidget {
                         isLoading: controller.isTogglingKillSwitch,
                         backgroundColor: killSwitchActive
                             ? PhantomColors.negative
-                            : PhantomColors.surfaceElevated,
+                            : PhantomColors.negative.withValues(alpha: 0.08),
                         borderColor: killSwitchActive
                             ? PhantomColors.negative
-                            : PhantomColors.subtleBorder,
+                            : PhantomColors.negative.withValues(alpha: 0.45),
                         iconColor: killSwitchActive
                             ? Colors.white
-                            : PhantomColors.textPrimary,
+                            : PhantomColors.negative,
                         labelColor: killSwitchActive
                             ? PhantomColors.negative
                             : PhantomColors.textPrimary,
@@ -824,7 +824,8 @@ class DashboardScreen extends StatelessWidget {
                             _RiskMetaChip(
                               label: 'PnL Dia',
                               value: formatSignedUsdtFixed(
-                                balance?.dailyPnlQuote,
+                                balance?.dailyRealizedPnlQuote ??
+                                    balance?.dailyPnlQuote,
                               ),
                             ),
                           ],

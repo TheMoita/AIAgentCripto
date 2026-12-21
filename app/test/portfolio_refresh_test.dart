@@ -167,7 +167,7 @@ void main() {
       expect(api.lastPortfolioRefreshPrices, isTrue);
       expect(api.portfolioRefreshCalls, 1);
       expect(find.text('115.00 USDT'), findsOneWidget);
-      expect(find.text('+15.00 USDT'), findsOneWidget);
+      expect(find.text('+15.00 USDT (+15.00%)'), findsOneWidget);
       expect(find.text('2300.00'), findsOneWidget);
 
       // Simulate transient network failure during pull-to-refresh -> keep visible data

@@ -38,21 +38,6 @@ String _formatMonthTitle(int year, int month) {
   return '${_ptMonths[idx]} $year';
 }
 
-String _formatSignedDollar(String? raw) {
-  final formatted = formatSignedUsdtFixed(raw);
-  if (formatted == '--') {
-    return '--';
-  }
-  final numeric = formatted.replaceFirst(RegExp(r'\s+USDT$'), '');
-  if (numeric.startsWith('+')) {
-    return '+\$${numeric.substring(1)}';
-  }
-  if (numeric.startsWith('-')) {
-    return '-\$${numeric.substring(1)}';
-  }
-  return '\$$numeric';
-}
-
 String _formatCompactSigned(String? raw) {
   final formatted = formatSignedUsdtFixed(raw);
   if (formatted == '--') {
@@ -80,8 +65,19 @@ Color _exitReasonColor(String reason) {
   return switch (reason.toUpperCase()) {
     'TAKE_PROFIT' => PhantomColors.positive,
     'STOP_LOSS' => PhantomColors.negative,
+    'MANUAL' => PhantomColors.warning,
     'SIGNAL' => PhantomColors.accent,
     _ => PhantomColors.textSecondary,
+  };
+}
+
+String _exitReasonLabel(String reason) {
+  return switch (reason.toUpperCase()) {
+    'TAKE_PROFIT' => 'Take Profit',
+    'STOP_LOSS' => 'Stop Loss',
+    'SIGNAL' => 'Sinal',
+    'MANUAL' => 'Fecho Manual',
+    _ => reason,
   };
 }
 
@@ -246,7 +242,9 @@ class CalendarScreen extends StatelessWidget {
                                           WrapCrossAlignment.center,
                                       children: [
                                         StatusBadge(
-                                          label: trade.exitReason,
+                                          label: _exitReasonLabel(
+                                            trade.exitReason,
+                                          ),
                                           color: _exitReasonColor(
                                             trade.exitReason,
                                           ),
@@ -512,7 +510,7 @@ class CalendarScreen extends StatelessWidget {
                                   fit: BoxFit.scaleDown,
                                   alignment: Alignment.centerLeft,
                                   child: Text(
-                                    _formatSignedDollar(
+                                    formatSignedUsdtFixed(
                                       calendarData.totalPnlQuote,
                                     ),
                                     key: const Key('calendar_monthly_pnl'),
@@ -550,7 +548,7 @@ class CalendarScreen extends StatelessWidget {
                                   fit: BoxFit.scaleDown,
                                   alignment: Alignment.centerLeft,
                                   child: Text(
-                                    '${calendarData.totalTrades} trades · ${formatUsdtFixed(calendarData.winRatePct, decimals: 1).replaceFirst(RegExp(r'\s+USDT$'), '')}% win',
+                                    '${formatTradeCount(calendarData.totalTrades)} · ${formatUsdtFixed(calendarData.winRatePct, decimals: 1).replaceFirst(RegExp(r'\s+USDT$'), '')}% win',
                                     style: tabularStyle(
                                       Theme.of(context).textTheme.bodyMedium,
                                       fontSize: 13.5,
@@ -634,9 +632,14 @@ class CalendarScreen extends StatelessWidget {
                           }
 
                           final summary = calendarData.dayFor(dayNumber);
-                          final isToday = nowLocal.year == year &&
-                              nowLocal.month == month &&
-                              nowLocal.day == dayNumber;
+                          final todayDate = DateTime(
+                            nowLocal.year,
+                            nowLocal.month,
+                            nowLocal.day,
+                          );
+                          final cellDate = DateTime(year, month, dayNumber);
+                          final isToday = cellDate == todayDate;
+                          final isFuture = cellDate.isAfter(todayDate);
 
                           return Expanded(
                             child: Padding(
@@ -647,6 +650,7 @@ class CalendarScreen extends StatelessWidget {
                                 day: dayNumber,
                                 summary: summary,
                                 isToday: isToday,
+                                isFuture: isFuture,
                                 onTap: summary != null && summary.tradeCount > 0
                                     ? () => _showDayTradesSheet(
                                           context,
@@ -716,12 +720,14 @@ class _CalendarDayCell extends StatelessWidget {
     required this.day,
     required this.summary,
     required this.isToday,
+    this.isFuture = false,
     this.onTap,
   });
 
   final int day;
   final CalendarDaySummary? summary;
   final bool isToday;
+  final bool isFuture;
   final VoidCallback? onTap;
 
   @override
@@ -729,6 +735,7 @@ class _CalendarDayCell extends StatelessWidget {
     final hasTrades = summary != null && summary!.tradeCount > 0;
     final isPos = hasTrades && isPositiveDecimal(summary!.realizedPnlQuote);
     final isNeg = hasTrades && isNegativeDecimal(summary!.realizedPnlQuote);
+    final dimFuture = isFuture && !hasTrades;
 
     final Color bgColor;
     final Color borderColor;
@@ -755,7 +762,7 @@ class _CalendarDayCell extends StatelessWidget {
 
     final borderWidth = isToday ? 1.6 : 1.0;
 
-    return Material(
+    final cell = Material(
       color: Colors.transparent,
       child: InkWell(
         onTap: onTap,
@@ -811,7 +818,7 @@ class _CalendarDayCell extends StatelessWidget {
                     color: PhantomColors.textSecondary,
                   ),
                 ),
-              ] else ...[
+              ] else if (!dimFuture) ...[
                 const Center(
                   child: Text(
                     '—',
@@ -822,11 +829,18 @@ class _CalendarDayCell extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(height: 6),
+              ] else ...[
+                const SizedBox(height: 18),
               ],
             ],
           ),
         ),
       ),
     );
+
+    if (dimFuture) {
+      return Opacity(opacity: 0.38, child: cell);
+    }
+    return cell;
   }
 }

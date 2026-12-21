@@ -280,6 +280,7 @@ class TradingAgentRunner:
 
         for _ in range(max_validation_rounds):
             attempt_skip_models = set(active_degraded) | validation_failed_models
+            round_start = time.monotonic()
             try:
                 llm_response = self._llm.generate_signal_with_skips(
                     SYSTEM_PROMPT,
@@ -341,7 +342,12 @@ class TradingAgentRunner:
                 )
 
                 used_model = llm_response.model_name
-                if used_model not in retried_validation_models:
+                round_elapsed = time.monotonic() - round_start
+                budget_half = self._settings.llm_model_budget_seconds * 0.5
+                if (
+                    used_model not in retried_validation_models
+                    and round_elapsed < budget_half
+                ):
                     retried_validation_models.add(used_model)
                     logger.warning(
                         "Retrying symbol=%s once on model=%s after VALIDATION_ERROR (finish_reason=%s)",
@@ -352,6 +358,14 @@ class TradingAgentRunner:
                     if self._llm.provider_name != "mock":
                         self._sleep_fn(1.0)
                     continue
+                if round_elapsed >= budget_half and used_model not in retried_validation_models:
+                    logger.warning(
+                        "Skipping same-model VALIDATION_ERROR retry due to latency budget: symbol=%s model=%s elapsed=%.1fs budget_half=%.1fs",
+                        symbol,
+                        used_model,
+                        round_elapsed,
+                        budget_half,
+                    )
 
                 validation_failed_models.add(used_model)
                 remaining_models = [

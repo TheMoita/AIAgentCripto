@@ -248,7 +248,10 @@ class AppController extends ChangeNotifier {
       final analyticsFuture = _fetchPortfolioAnalyticsSafely(_analyticsDays);
       final results = await Future.wait<dynamic>([
         _apiService.getConfig(),
-        _apiService.getPortfolio(refreshPrices: refreshPrices),
+        _apiService.getPortfolio(
+          refreshPrices: refreshPrices,
+          tzOffsetMinutes: tzOffset,
+        ),
         _apiService.getSignals(
           limit: 50,
           offset: 0,

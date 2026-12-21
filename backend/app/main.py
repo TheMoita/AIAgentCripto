@@ -46,6 +46,7 @@ from app.services.trading_service import (
     bot_config_to_risk_config,
     build_monthly_pnl_calendar,
     build_portfolio_analytics,
+    compute_daily_realized_pnl,
     get_last_stop_loss_timestamps,
     reject_signal,
     submit_paper_signal,
@@ -250,6 +251,8 @@ class OrderView(BaseModel):
     notional_quote: Decimal
     fee: Decimal
     fee_currency: Optional[str] = None
+    realized_pnl_quote: Optional[Decimal] = None
+    realized_pnl_pct: Optional[Decimal] = None
     filled_at: Optional[UtcDateTime] = None
     created_at: UtcDateTime
 
@@ -540,7 +543,11 @@ def _to_signal_view(row: SignalRow) -> SignalView:
     )
 
 
-def _to_order_view(row: OrderRow) -> OrderView:
+def _to_order_view(
+    row: OrderRow,
+    realized_pnl_quote: Optional[Decimal] = None,
+    realized_pnl_pct: Optional[Decimal] = None,
+) -> OrderView:
     return OrderView(
         id=row.id,
         signal_id=row.signal_id,
@@ -571,6 +578,8 @@ def _to_order_view(row: OrderRow) -> OrderView:
         notional_quote=Decimal(row.notional_quote),
         fee=Decimal(row.fee),
         fee_currency=row.fee_currency,
+        realized_pnl_quote=realized_pnl_quote,
+        realized_pnl_pct=realized_pnl_pct,
         filled_at=row.filled_at,
         created_at=row.created_at,
     )
@@ -845,6 +854,7 @@ def create_app(
     )
     def get_portfolio(
         refresh_prices: bool = Query(default=False),
+        tz_offset_minutes: int = Query(default=0, ge=-720, le=840),
     ) -> PortfolioResponse:
         with session_factory() as session:
             open_pos_syms = list(
@@ -898,6 +908,16 @@ def create_app(
                                 )
 
             balance = broker.get_balances(tickers=tickers, session=session)
+            daily_realized_pnl = compute_daily_realized_pnl(
+                session=session,
+                tz_offset_minutes=tz_offset_minutes,
+            )
+            balance = balance.model_copy(
+                update={
+                    "daily_pnl_quote": daily_realized_pnl,
+                    "daily_realized_pnl_quote": daily_realized_pnl,
+                }
+            )
             positions = broker.get_open_positions(tickers=tickers, session=session)
             session.commit()
 
@@ -1086,8 +1106,52 @@ def create_app(
                     .limit(limit)
                 ).all()
             )
+            sell_order_ids = [row.id for row in rows if row.side == "SELL"]
+            pnl_by_order: Dict[str, Any] = {}
+            if sell_order_ids:
+                closed_rows = session.execute(
+                    select(
+                        PaperPositionRow.closed_order_id,
+                        PaperPositionRow.realized_pnl_quote,
+                        PaperPositionRow.cost_basis_quote,
+                    ).where(
+                        PaperPositionRow.status == "CLOSED",
+                        PaperPositionRow.closed_order_id.in_(sell_order_ids),
+                    )
+                ).all()
+                agg: Dict[str, List[Decimal]] = {}
+                for closed_oid, raw_pnl, raw_cost in closed_rows:
+                    if not closed_oid:
+                        continue
+                    entry = agg.setdefault(
+                        closed_oid, [Decimal("0"), Decimal("0")]
+                    )
+                    if raw_pnl is not None:
+                        entry[0] += Decimal(raw_pnl)
+                    if raw_cost is not None:
+                        entry[1] += Decimal(raw_cost)
+                quant8 = Decimal("0.00000001")
+                for oid, (sum_pnl, sum_cost) in agg.items():
+                    pnl_q8 = sum_pnl.quantize(quant8)
+                    pct_q8 = (
+                        ((sum_pnl / sum_cost) * Decimal("100")).quantize(quant8)
+                        if sum_cost > Decimal("0")
+                        else None
+                    )
+                    pnl_by_order[oid] = (pnl_q8, pct_q8)
             return PaginatedOrdersResponse(
-                items=[_to_order_view(row) for row in rows],
+                items=[
+                    _to_order_view(
+                        row,
+                        realized_pnl_quote=(
+                            pnl_by_order[row.id][0] if row.id in pnl_by_order else None
+                        ),
+                        realized_pnl_pct=(
+                            pnl_by_order[row.id][1] if row.id in pnl_by_order else None
+                        ),
+                    )
+                    for row in rows
+                ],
                 total=total,
                 limit=limit,
                 offset=offset,

@@ -22,7 +22,10 @@ abstract class TradingApiService {
   Future<ManualClosePositionResult> closePosition(String positionId);
   Future<SystemHealthSummary> getSystemHealthSummary();
   Future<PortfolioAnalyticsData> getPortfolioAnalytics({int? days});
-  Future<PortfolioSummary> getPortfolio({bool refreshPrices = false});
+  Future<PortfolioSummary> getPortfolio({
+    bool refreshPrices = false,
+    int? tzOffsetMinutes,
+  });
   Future<PnlCalendarData> getPnlCalendar({
     required int year,
     required int month,
@@ -138,10 +141,18 @@ class HttpTradingApiService implements TradingApiService {
   }
 
   @override
-  Future<PortfolioSummary> getPortfolio({bool refreshPrices = false}) async {
+  Future<PortfolioSummary> getPortfolio({
+    bool refreshPrices = false,
+    int? tzOffsetMinutes,
+  }) async {
+    final query = <String, String>{
+      if (refreshPrices) 'refresh_prices': 'true',
+      if (tzOffsetMinutes != null)
+        'tz_offset_minutes': tzOffsetMinutes.toString(),
+    };
     final json = await _apiClient.getJson(
       '/api/v1/portfolio',
-      queryParameters: refreshPrices ? const {'refresh_prices': 'true'} : null,
+      queryParameters: query.isEmpty ? null : query,
     );
     return PortfolioSummary.fromJson(json);
   }

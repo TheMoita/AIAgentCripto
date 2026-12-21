@@ -21,6 +21,8 @@ class OrderItem {
     required this.notionalQuote,
     required this.fee,
     this.feeCurrency,
+    this.realizedPnlQuote,
+    this.realizedPnlPct,
     this.filledAt,
     this.createdAt,
   });
@@ -44,6 +46,8 @@ class OrderItem {
   final String notionalQuote;
   final String fee;
   final String? feeCurrency;
+  final String? realizedPnlQuote;
+  final String? realizedPnlPct;
   final DateTime? filledAt;
   final DateTime? createdAt;
 
@@ -68,6 +72,8 @@ class OrderItem {
       notionalQuote: (json['notional_quote'] ?? '0').toString(),
       fee: (json['fee'] ?? '0').toString(),
       feeCurrency: json['fee_currency']?.toString(),
+      realizedPnlQuote: json['realized_pnl_quote']?.toString(),
+      realizedPnlPct: json['realized_pnl_pct']?.toString(),
       filledAt: parseUtcDateTime(json['filled_at']),
       createdAt: parseUtcDateTime(json['created_at']),
     );

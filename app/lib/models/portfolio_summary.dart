@@ -11,6 +11,7 @@ class BalanceData {
     required this.totalEquityQuote,
     required this.dailyStartEquityQuote,
     required this.dailyPnlQuote,
+    this.dailyRealizedPnlQuote,
     required this.dailyDrawdownPct,
     required this.realizedPnlQuote,
     required this.unrealizedPnlQuote,
@@ -23,6 +24,7 @@ class BalanceData {
   final String totalEquityQuote;
   final String dailyStartEquityQuote;
   final String dailyPnlQuote;
+  final String? dailyRealizedPnlQuote;
   final String dailyDrawdownPct;
   final String realizedPnlQuote;
   final String unrealizedPnlQuote;
@@ -40,6 +42,7 @@ class BalanceData {
       dailyStartEquityQuote:
           (json['daily_start_equity_quote'] ?? '0').toString(),
       dailyPnlQuote: (json['daily_pnl_quote'] ?? '0').toString(),
+      dailyRealizedPnlQuote: _optDecimal(json['daily_realized_pnl_quote']),
       dailyDrawdownPct: (json['daily_drawdown_pct'] ?? '0').toString(),
       realizedPnlQuote: (json['realized_pnl_quote'] ?? '0').toString(),
       unrealizedPnlQuote: (json['unrealized_pnl_quote'] ?? '0').toString(),

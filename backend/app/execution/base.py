@@ -133,6 +133,7 @@ class BalanceSnapshot(BaseModel):
     total_equity_quote: Decimal
     daily_start_equity_quote: Decimal
     daily_pnl_quote: Decimal
+    daily_realized_pnl_quote: Optional[Decimal] = None
     daily_drawdown_pct: Decimal
     realized_pnl_quote: Decimal
     unrealized_pnl_quote: Decimal

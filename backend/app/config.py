@@ -119,6 +119,7 @@ class Settings(BaseModel):
     llm_api_key: Optional[str] = Field(default=None)
     llm_base_url: Optional[str] = Field(default=None)
     llm_timeout_seconds: float = Field(default=18.0, gt=0.0, le=300.0)
+    llm_model_budget_seconds: float = Field(default=40.0, gt=0.0, le=300.0)
     llm_max_retries: int = Field(default=3, ge=0, le=5)
     llm_retry_jitter_max_seconds: float = Field(default=1.5, ge=0.0, le=5.0)
     llm_retry_max_delay_seconds: float = Field(default=30.0, ge=1.0, le=120.0)
@@ -318,6 +319,9 @@ def load_settings(
         llm_api_key=source.get("LLM_API_KEY"),
         llm_base_url=source.get("LLM_BASE_URL"),
         llm_timeout_seconds=float(source.get("LLM_TIMEOUT_SECONDS", "18")),
+        llm_model_budget_seconds=float(
+            source.get("LLM_MODEL_BUDGET_SECONDS", "40")
+        ),
         llm_max_retries=int(source.get("LLM_MAX_RETRIES", "3")),
         llm_retry_jitter_max_seconds=float(
             source.get("LLM_RETRY_JITTER_MAX_SECONDS", "1.5")

@@ -391,6 +391,7 @@ class GeminiLLMProvider(LLMProvider):
         model_name: str = "gemini-2.5-flash",
         fallback_models: Sequence[str] = (),
         timeout_seconds: float = 18.0,
+        model_budget_seconds: float = 40.0,
         max_output_tokens: int = 2048,
         thinking_budget: Optional[int] = None,
         thinking_level: Optional[str] = None,
@@ -400,6 +401,7 @@ class GeminiLLMProvider(LLMProvider):
         retry_max_delay_seconds: float = 30.0,
         sleep_fn: Callable[[float], None] = time.sleep,
         jitter_fn: Callable[[], float] = random.random,
+        clock_fn: Callable[[], float] = time.monotonic,
         transport: Optional[httpx.BaseTransport] = None,
     ) -> None:
         self.provider_name = "gemini"
@@ -411,6 +413,7 @@ class GeminiLLMProvider(LLMProvider):
                 self._model_chain.append(norm)
         self._api_key = api_key
         self._timeout_seconds = timeout_seconds
+        self._model_budget_seconds = max(1.0, float(model_budget_seconds))
         self._max_output_tokens = max_output_tokens
         self._thinking_budget = thinking_budget
         self._thinking_level = thinking_level.strip().lower() if thinking_level else None
@@ -419,6 +422,7 @@ class GeminiLLMProvider(LLMProvider):
         self._retry_max_delay_seconds = max(1.0, float(retry_max_delay_seconds))
         self._sleep_fn = sleep_fn
         self._jitter_fn = jitter_fn
+        self._clock_fn = clock_fn
         self._transport = transport
 
     @property
@@ -500,11 +504,12 @@ class GeminiLLMProvider(LLMProvider):
             }
         ]
         http_timeout = _build_http_timeout(self._timeout_seconds)
-        start = time.monotonic()
+        start = self._clock_fn()
         last_error: Optional[LLMProviderError] = None
         newly_degraded: List[str] = []
 
         for candidate_model in active_chain:
+            model_start = self._clock_fn()
             body = {
                 "systemInstruction": {"parts": [{"text": system_prompt}]},
                 "contents": base_contents,
@@ -516,10 +521,28 @@ class GeminiLLMProvider(LLMProvider):
             )
             max_attempts = 1 + len(self._retry_delays)
             for attempt in range(max_attempts):
-                attempt_start = time.monotonic()
+                remaining_budget = self._model_budget_seconds - (
+                    self._clock_fn() - model_start
+                )
+                if remaining_budget <= 0:
+                    if candidate_model not in newly_degraded:
+                        newly_degraded.append(candidate_model)
+                    logger.warning(
+                        "Gemini model budget exhausted, failing over: symbol=%s model=%s budget=%.1fs attempt=%d/%d",
+                        symbol,
+                        candidate_model,
+                        self._model_budget_seconds,
+                        attempt + 1,
+                        max_attempts,
+                    )
+                    break
+                attempt_timeout = _build_http_timeout(
+                    min(self._timeout_seconds, max(1.0, remaining_budget))
+                )
+                attempt_start = self._clock_fn()
                 try:
                     with httpx.Client(
-                        timeout=http_timeout, transport=self._transport
+                        timeout=attempt_timeout, transport=self._transport
                     ) as client:
                         resp = client.post(
                             url,
@@ -564,9 +587,9 @@ class GeminiLLMProvider(LLMProvider):
                     usage = data.get("usageMetadata")
                     usage_dict = usage if isinstance(usage, dict) else {}
                     attempt_latency_ms = max(
-                        0, int((time.monotonic() - attempt_start) * 1000)
+                        0, int((self._clock_fn() - attempt_start) * 1000)
                     )
-                    latency_ms = max(0, int((time.monotonic() - start) * 1000))
+                    latency_ms = max(0, int((self._clock_fn() - start) * 1000))
                     logger.info(
                         "Gemini call succeeded: symbol=%s model=%s attempt=%d/%d latency_ms=%d finish_reason=%s",
                         symbol,
@@ -590,7 +613,7 @@ class GeminiLLMProvider(LLMProvider):
                     )
                 except Exception as exc:
                     attempt_latency_ms = max(
-                        0, int((time.monotonic() - attempt_start) * 1000)
+                        0, int((self._clock_fn() - attempt_start) * 1000)
                     )
                     provider_err = _handle_provider_exception(
                         provider_label="Gemini",
@@ -611,6 +634,22 @@ class GeminiLLMProvider(LLMProvider):
                                 max_delay=self._retry_max_delay_seconds,
                                 jitter_fn=self._jitter_fn,
                             )
+                            remaining_after = self._model_budget_seconds - (
+                                self._clock_fn() - model_start
+                            )
+                            if remaining_after <= delay + 1.0:
+                                if candidate_model not in newly_degraded:
+                                    newly_degraded.append(candidate_model)
+                                logger.warning(
+                                    "Gemini model budget too low for retry, failing over: symbol=%s model=%s status=%s remaining=%.1fs needed=%.1fs error=%s",
+                                    symbol,
+                                    candidate_model,
+                                    _extract_error_code_label(exc),
+                                    max(0.0, remaining_after),
+                                    delay + 1.0,
+                                    provider_err,
+                                )
+                                break
                             logger.warning(
                                 "Gemini transient error (retrying): symbol=%s model=%s status=%s attempt=%d/%d latency_ms=%d retry_in=%.2fs error=%s",
                                 symbol,
@@ -673,12 +712,14 @@ class OpenAICompatibleLLMProvider(LLMProvider):
         fallback_models: Sequence[str] = (),
         base_url: str = "https://api.openai.com/v1",
         timeout_seconds: float = 15.0,
+        model_budget_seconds: float = 40.0,
         retry_delays: Optional[Sequence[float]] = None,
         max_retries: int = 3,
         retry_jitter_max_seconds: float = 1.5,
         retry_max_delay_seconds: float = 30.0,
         sleep_fn: Callable[[float], None] = time.sleep,
         jitter_fn: Callable[[], float] = random.random,
+        clock_fn: Callable[[], float] = time.monotonic,
         transport: Optional[httpx.BaseTransport] = None,
     ) -> None:
         self.provider_name = "openai_compatible"
@@ -691,11 +732,13 @@ class OpenAICompatibleLLMProvider(LLMProvider):
         self._api_key = api_key
         self._base_url = base_url.rstrip("/")
         self._timeout_seconds = timeout_seconds
+        self._model_budget_seconds = max(1.0, float(model_budget_seconds))
         self._retry_delays = _resolve_retry_delays(max_retries, retry_delays)
         self._retry_jitter_max_seconds = max(0.0, float(retry_jitter_max_seconds))
         self._retry_max_delay_seconds = max(1.0, float(retry_max_delay_seconds))
         self._sleep_fn = sleep_fn
         self._jitter_fn = jitter_fn
+        self._clock_fn = clock_fn
         self._transport = transport
 
     @property
@@ -732,11 +775,12 @@ class OpenAICompatibleLLMProvider(LLMProvider):
 
         url = f"{self._base_url}/chat/completions"
         http_timeout = _build_http_timeout(self._timeout_seconds)
-        start = time.monotonic()
+        start = self._clock_fn()
         last_error: Optional[LLMProviderError] = None
         newly_degraded: List[str] = []
 
         for candidate_model in active_chain:
+            model_start = self._clock_fn()
             body = {
                 "model": candidate_model,
                 "temperature": 0.1,
@@ -748,10 +792,28 @@ class OpenAICompatibleLLMProvider(LLMProvider):
             }
             max_attempts = 1 + len(self._retry_delays)
             for attempt in range(max_attempts):
-                attempt_start = time.monotonic()
+                remaining_budget = self._model_budget_seconds - (
+                    self._clock_fn() - model_start
+                )
+                if remaining_budget <= 0:
+                    if candidate_model not in newly_degraded:
+                        newly_degraded.append(candidate_model)
+                    logger.warning(
+                        "OpenAI-compatible model budget exhausted, failing over: symbol=%s model=%s budget=%.1fs attempt=%d/%d",
+                        symbol,
+                        candidate_model,
+                        self._model_budget_seconds,
+                        attempt + 1,
+                        max_attempts,
+                    )
+                    break
+                attempt_timeout = _build_http_timeout(
+                    min(self._timeout_seconds, max(1.0, remaining_budget))
+                )
+                attempt_start = self._clock_fn()
                 try:
                     with httpx.Client(
-                        timeout=http_timeout, transport=self._transport
+                        timeout=attempt_timeout, transport=self._transport
                     ) as client:
                         resp = client.post(
                             url,
@@ -762,7 +824,7 @@ class OpenAICompatibleLLMProvider(LLMProvider):
                         data = resp.json()
                     raw_text = data["choices"][0]["message"]["content"]
                     finish_reason = data["choices"][0].get("finish_reason")
-                    latency_ms = max(0, int((time.monotonic() - start) * 1000))
+                    latency_ms = max(0, int((self._clock_fn() - start) * 1000))
                     return LLMResponse(
                         raw_text=str(raw_text),
                         provider=self.provider_name,
@@ -775,7 +837,7 @@ class OpenAICompatibleLLMProvider(LLMProvider):
                     )
                 except Exception as exc:
                     attempt_latency_ms = max(
-                        0, int((time.monotonic() - attempt_start) * 1000)
+                        0, int((self._clock_fn() - attempt_start) * 1000)
                     )
                     provider_err = _handle_provider_exception(
                         provider_label="OpenAI-compatible",
@@ -796,6 +858,22 @@ class OpenAICompatibleLLMProvider(LLMProvider):
                                 max_delay=self._retry_max_delay_seconds,
                                 jitter_fn=self._jitter_fn,
                             )
+                            remaining_after = self._model_budget_seconds - (
+                                self._clock_fn() - model_start
+                            )
+                            if remaining_after <= delay + 1.0:
+                                if candidate_model not in newly_degraded:
+                                    newly_degraded.append(candidate_model)
+                                logger.warning(
+                                    "OpenAI-compatible model budget too low for retry, failing over: symbol=%s model=%s status=%s remaining=%.1fs needed=%.1fs error=%s",
+                                    symbol,
+                                    candidate_model,
+                                    _extract_error_code_label(exc),
+                                    max(0.0, remaining_after),
+                                    delay + 1.0,
+                                    provider_err,
+                                )
+                                break
                             logger.warning(
                                 "OpenAI-compatible transient error (retrying): symbol=%s model=%s status=%s attempt=%d/%d latency_ms=%d retry_in=%.2fs error=%s",
                                 symbol,
@@ -848,6 +926,7 @@ def build_llm_provider(settings: Settings) -> LLMProvider:
             model_name=settings.llm_model,
             fallback_models=settings.llm_fallback_models,
             timeout_seconds=settings.llm_timeout_seconds,
+            model_budget_seconds=settings.llm_model_budget_seconds,
             max_output_tokens=settings.llm_max_output_tokens,
             thinking_budget=settings.llm_thinking_budget,
             thinking_level=settings.llm_thinking_level,
@@ -861,6 +940,7 @@ def build_llm_provider(settings: Settings) -> LLMProvider:
         fallback_models=settings.llm_fallback_models,
         base_url=settings.llm_base_url or "https://api.openai.com/v1",
         timeout_seconds=settings.llm_timeout_seconds,
+        model_budget_seconds=settings.llm_model_budget_seconds,
         max_retries=settings.llm_max_retries,
         retry_jitter_max_seconds=settings.llm_retry_jitter_max_seconds,
         retry_max_delay_seconds=settings.llm_retry_max_delay_seconds,

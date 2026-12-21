@@ -894,6 +894,31 @@ def _win_rate(wins: int, total: int) -> Decimal:
     return _q2((Decimal(wins) / Decimal(total)) * Decimal("100"))
 
 
+def compute_daily_realized_pnl(
+    session: Session,
+    tz_offset_minutes: int = 0,
+    now: Optional[datetime] = None,
+) -> Decimal:
+    """Return net realized P&L for positions closed today in the caller's timezone (aligned with Calendar)."""
+    eval_now = _ensure_utc(now or _utcnow())
+    offset_delta = timedelta(minutes=tz_offset_minutes)
+    local_today = (eval_now + offset_delta).date()
+
+    closed_rows = list(
+        session.scalars(
+            select(PaperPositionRow).where(PaperPositionRow.status == "CLOSED")
+        ).all()
+    )
+    total = Decimal("0.00000000")
+    for pos in closed_rows:
+        ts = pos.closed_at or pos.updated_at
+        if ts is None:
+            continue
+        if (_ensure_utc(ts) + offset_delta).date() == local_today:
+            total = _q8(total + Decimal(pos.realized_pnl_quote or Decimal("0")))
+    return total
+
+
 def build_portfolio_analytics(
     session: Session,
     settings: Settings,

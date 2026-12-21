@@ -336,7 +336,7 @@ class _PositionsList extends StatelessWidget {
                             ),
                             const SizedBox(height: 2),
                             Text(
-                              '${formatDecimal(pos.quantity, minDecimals: 4, maxDecimals: 8)} un.',
+                              '${formatQuantity(pos.quantity)} un.',
                               style: tabularStyle(
                                 theme.textTheme.bodySmall,
                                 color: PhantomColors.textSecondary,
@@ -359,7 +359,27 @@ class _PositionsList extends StatelessWidget {
                           ),
                           const SizedBox(height: 2),
                           Text(
-                            formatSignedUsdtFixed(pos.unrealizedPnlQuote),
+                            () {
+                              final pnlText =
+                                  formatSignedUsdtFixed(pos.unrealizedPnlQuote);
+                              final rawPct = pos.unrealizedPnlPct;
+                              if (rawPct == null || rawPct.trim().isEmpty) {
+                                return pnlText;
+                              }
+                              final pctNum = formatDecimal(
+                                rawPct,
+                                minDecimals: 2,
+                                maxDecimals: 2,
+                              );
+                              if (pctNum == '--') {
+                                return pnlText;
+                              }
+                              final signedPct = isPositiveDecimal(rawPct) &&
+                                      !pctNum.startsWith('+')
+                                  ? '+$pctNum%'
+                                  : '$pctNum%';
+                              return '$pnlText ($signedPct)';
+                            }(),
                             style: tabularStyle(
                               theme.textTheme.bodySmall,
                               fontWeight: FontWeight.w700,
@@ -384,24 +404,6 @@ class _PositionsList extends StatelessWidget {
                         child: _ElevatedBox(
                           label: 'Atual',
                           value: formatDecimal(pos.currentPrice),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 8),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: _ElevatedBox(
-                          label: 'Stop Loss',
-                          value: formatDecimal(pos.stopLossPrice),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: _ElevatedBox(
-                          label: 'Take Profit',
-                          value: formatDecimal(pos.takeProfitPrice),
                         ),
                       ),
                     ],
@@ -476,6 +478,37 @@ class _PositionsList extends StatelessWidget {
   }
 }
 
+String _orderSideLabel(String side) {
+  return switch (side.toUpperCase()) {
+    'BUY' => 'Compra',
+    'SELL' => 'Venda',
+    _ => side,
+  };
+}
+
+String _orderStatusLabel(String status) {
+  return switch (status.toUpperCase()) {
+    'FILLED' => 'Executada',
+    'CANCELED' => 'Cancelada',
+    'REJECTED' => 'Rejeitada',
+    'FAILED' => 'Falhada',
+    'PENDING' => 'Pendente',
+    'OPEN' => 'Aberta',
+    'PARTIALLY_FILLED' => 'Parcial',
+    _ => status,
+  };
+}
+
+String _orderTriggerLabel(String trigger) {
+  return switch (trigger.toUpperCase()) {
+    'STOP_LOSS' => 'Stop Loss',
+    'TAKE_PROFIT' => 'Take Profit',
+    'SIGNAL' => 'Sinal',
+    'MANUAL' => 'Fecho Manual',
+    _ => trigger,
+  };
+}
+
 class _OrdersList extends StatelessWidget {
   const _OrdersList({
     required this.orders,
@@ -536,9 +569,26 @@ class _OrdersList extends StatelessWidget {
                                     ),
                                   ),
                                   StatusBadge(
-                                    label: order.side,
+                                    label: _orderSideLabel(order.side),
                                     color: sideColor,
                                   ),
+                                  if (order.side.toUpperCase() == 'SELL' &&
+                                      order.realizedPnlQuote != null)
+                                    StatusBadge(
+                                      key: Key('order_realized_pnl_${order.id}'),
+                                      label: formatSignedUsdtFixed(
+                                        order.realizedPnlQuote,
+                                      ),
+                                      color: isNegativeDecimal(
+                                        order.realizedPnlQuote,
+                                      )
+                                          ? PhantomColors.negative
+                                          : isPositiveDecimal(
+                                              order.realizedPnlQuote,
+                                            )
+                                              ? PhantomColors.positive
+                                              : PhantomColors.textSecondary,
+                                    ),
                                 ],
                               ),
                               const SizedBox(height: 4),
@@ -547,11 +597,13 @@ class _OrdersList extends StatelessWidget {
                                 runSpacing: 4,
                                 children: [
                                   StatusBadge(
-                                    label: order.triggerSource,
+                                    label: _orderTriggerLabel(
+                                      order.triggerSource,
+                                    ),
                                     color: PhantomColors.accent,
                                   ),
                                   StatusBadge(
-                                    label: order.status,
+                                    label: _orderStatusLabel(order.status),
                                     color: PhantomColors.positive,
                                   ),
                                 ],
@@ -599,7 +651,7 @@ class _OrdersList extends StatelessWidget {
                         const SizedBox(width: 8),
                         Expanded(
                           child: _ElevatedBox(
-                            label: 'Taxa (Fee)',
+                            label: 'Comissão',
                             value:
                                 '${formatDecimal(order.fee, minDecimals: 2, maxDecimals: 6)} ${order.feeCurrency ?? 'USDT'}',
                           ),
@@ -810,7 +862,7 @@ class _AgentRunsListState extends State<_AgentRunsList> {
                             ),
                           StatusBadge(label: run.status, color: statusColor),
                           StatusBadge(
-                            label: '${run.latencyMs} ms',
+                            label: formatLatency(run.latencyMs),
                             color: PhantomColors.textSecondary,
                           ),
                           if (run.totalTokens != null)
@@ -835,7 +887,7 @@ class _AgentRunsListState extends State<_AgentRunsList> {
                       ],
                       const SizedBox(height: 8),
                       Text(
-                        '${run.provider} · ${run.modelName} · ${run.timeframe} · ${formatShortDateTime(run.createdAt)}',
+                        '${run.modelName} · ${formatShortDateTime(run.createdAt)}',
                         style: tabularStyle(
                           theme.textTheme.bodySmall,
                           color: PhantomColors.textSecondary,
@@ -1301,7 +1353,7 @@ class _PortfolioAnalyticsView extends StatelessWidget {
                           ),
                           const SizedBox(height: 4),
                           Text(
-                            '${src.tradeCount} trades · ${formatDecimal(src.winRatePct, minDecimals: 0, maxDecimals: 1)}% WR',
+                            '${formatTradeCount(src.tradeCount)} · ${formatDecimal(src.winRatePct, minDecimals: 0, maxDecimals: 1)}% WR',
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: tabularStyle(
@@ -1474,7 +1526,7 @@ class _PortfolioAnalyticsView extends StatelessWidget {
                                   ],
                                 ),
                                 Text(
-                                  '${sym.tradeCount} trades · ${formatDecimal(sym.winRatePct, minDecimals: 0, maxDecimals: 1)}% WR',
+                                  '${formatTradeCount(sym.tradeCount)} · ${formatDecimal(sym.winRatePct, minDecimals: 0, maxDecimals: 1)}% WR',
                                   style: tabularStyle(
                                     theme.textTheme.labelSmall,
                                     color: PhantomColors.textSecondary,

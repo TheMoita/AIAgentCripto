@@ -5,7 +5,6 @@ import '../models/signal_item.dart';
 import '../state/app_controller.dart';
 import '../widgets/signal_card.dart';
 import '../widgets/state_views.dart';
-import '../widgets/status_badge.dart';
 
 class SignalsScreen extends StatelessWidget {
   const SignalsScreen({
@@ -18,10 +17,15 @@ class SignalsScreen extends StatelessWidget {
   final VoidCallback onOpenSettings;
 
   Future<void> _confirmApprove(BuildContext context, SignalItem signal) async {
+    final actionLabel = switch (signal.action) {
+      'BUY' => 'Compra',
+      'SELL' => 'Venda',
+      _ => 'Manter',
+    };
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
-        title: Text('Aprovar ${signal.action} ${signal.symbol}?'),
+        title: Text('Aprovar $actionLabel ${signal.symbol}?'),
         content: const Text(
           'O backend vai revalidar TTL, price drift, kill switch e regras de risco antes de executar no broker.',
         ),
@@ -60,14 +64,19 @@ class SignalsScreen extends StatelessWidget {
 
   Future<void> _confirmReject(BuildContext context, SignalItem signal) async {
     final reasonController = TextEditingController();
+    final actionLabel = switch (signal.action) {
+      'BUY' => 'Compra',
+      'SELL' => 'Venda',
+      _ => 'Manter',
+    };
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
-        title: Text('Rejeitar ${signal.action} ${signal.symbol}?'),
+        title: Text('Rejeitar $actionLabel ${signal.symbol}?'),
         content: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            const Text('O sinal será marcado como REJECTED_BY_USER.'),
+            const Text('O sinal será marcado como rejeitado.'),
             const SizedBox(height: 12),
             TextField(
               controller: reasonController,
@@ -165,6 +174,11 @@ class SignalsScreen extends StatelessWidget {
             controller.botConfig?.riskConfig.executionMode ??
             controller.health?.executionMode ??
             'COPILOT';
+        final tradingMode =
+            controller.botConfig?.tradingMode ??
+            controller.health?.tradingMode ??
+            'PAPER';
+        final envLabel = tradingMode == 'LIVE' ? 'modo Real' : 'modo Paper';
         final isAutonomous = executionMode == 'AUTONOMOUS';
         final showPendingSection = !isAutonomous || pending.isNotEmpty;
 
@@ -183,30 +197,18 @@ class SignalsScreen extends StatelessWidget {
                 kFloatingNavBottomPadding,
               ),
               children: [
-                Row(
-                  children: [
-                    const Expanded(
-                      child: Text(
-                        'Sinais',
-                        style: TextStyle(
-                          fontSize: 22,
-                          fontWeight: FontWeight.w800,
-                          color: PhantomColors.textPrimary,
-                        ),
-                      ),
-                    ),
-                    StatusBadge(
-                      label: isAutonomous ? 'AUTÓNOMO' : 'COPILOTO',
-                      color: isAutonomous
-                          ? PhantomColors.warning
-                          : PhantomColors.accent,
-                    ),
-                  ],
+                const Text(
+                  'Sinais',
+                  style: TextStyle(
+                    fontSize: 22,
+                    fontWeight: FontWeight.w800,
+                    color: PhantomColors.textPrimary,
+                  ),
                 ),
                 const SizedBox(height: 6),
                 Text(
                   isAutonomous
-                      ? 'Modo Autónomo: sinais válidos executam diretamente no PaperBroker.'
+                      ? 'Modo Autónomo: sinais válidos executam diretamente em $envLabel.'
                       : 'Modo Copiloto: aprova ou rejeita propostas antes da execução.',
                   style: theme.textTheme.bodySmall?.copyWith(
                     color: PhantomColors.textSecondary,
@@ -248,7 +250,7 @@ class SignalsScreen extends StatelessWidget {
                       icon: Icons.inbox_outlined,
                       title: 'Sem sinais pendentes',
                       subtitle:
-                          'Novas propostas geradas pelo agente em modo COPILOT aparecem aqui.',
+                          'Novas propostas geradas pelo agente em modo Copiloto aparecem aqui.',
                     )
                   else
                     ...pending.map(

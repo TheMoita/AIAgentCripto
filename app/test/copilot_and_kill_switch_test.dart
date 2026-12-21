@@ -126,7 +126,7 @@ void main() {
       // Switch Portfolio to Ordens, return to Dashboard, then tap "Ver tudo" -> resets to Posições
       await tester.tap(find.byKey(const Key('portfolio_seg_orders')));
       await tester.pumpAndSettle();
-      expect(find.text('SIGNAL'), findsOneWidget);
+      expect(find.text('Sinal'), findsOneWidget);
 
       // Dismiss active snackbars so the floating nav island is unobstructed in rapid test taps
       ScaffoldMessenger.of(
@@ -201,11 +201,11 @@ void main() {
 
     // Scroll down to verify HOLD informativo card in history without APPROVED badge
     await tester.scrollUntilVisible(
-      find.text('HOLD · Informativo'),
+      find.text('Manter · Informativo'),
       200,
       scrollable: signalsScrollable,
     );
-    expect(find.text('HOLD · Informativo'), findsOneWidget);
+    expect(find.text('Manter · Informativo'), findsOneWidget);
     expect(find.text('APPROVED'), findsNothing);
 
     // Verify all 4 filter pills fit on a single horizontal row inside SingleChildScrollView
@@ -233,7 +233,7 @@ void main() {
 
     await tester.tap(find.text('Aprovar'));
     await tester.pumpAndSettle();
-    expect(find.text('Aprovar BUY ETH/USDT?'), findsOneWidget);
+    expect(find.text('Aprovar Compra ETH/USDT?'), findsOneWidget);
     await tester.tap(find.text('Confirmar'));
     await tester.pumpAndSettle();
 
@@ -271,7 +271,7 @@ void main() {
 
     await tester.tap(find.text('Rejeitar'));
     await tester.pumpAndSettle();
-    expect(find.text('Rejeitar BUY ETH/USDT?'), findsOneWidget);
+    expect(find.text('Rejeitar Compra ETH/USDT?'), findsOneWidget);
     await tester.tap(find.widgetWithText(FilledButton, 'Rejeitar'));
     await tester.pumpAndSettle();
 
@@ -340,7 +340,7 @@ void main() {
       );
       final setup = await _buildTestApp(tester, fakeApi: fakeApi);
 
-      // Signals tab in AUTONOMOUS mode with 0 pending hides 'Sem sinais pendentes'
+      // Signals tab in AUTONOMOUS mode with 0 pending hides 'Sem sinais pendentes' and mode badge
       await tester.tap(find.byKey(const Key('nav_tab_signals')));
       await tester.pumpAndSettle();
       expect(
@@ -348,7 +348,7 @@ void main() {
           of: find.byType(SignalsScreen),
           matching: find.text('AUTÓNOMO'),
         ),
-        findsOneWidget,
+        findsNothing,
       );
       expect(find.text('Sem sinais pendentes'), findsNothing);
       expect(find.text('Histórico de Sinais'), findsOneWidget);

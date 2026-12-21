@@ -246,3 +246,24 @@ bool isPositiveDecimal(String? raw) {
   }
   return parsed.intPart != '0' || RegExp(r'[1-9]').hasMatch(parsed.fracPart);
 }
+
+String formatLatency(int latencyMs) {
+  if (latencyMs >= 1000) {
+    return '${(latencyMs / 1000.0).toStringAsFixed(1)}s';
+  }
+  return '$latencyMs ms';
+}
+
+String formatQuantity(String? raw) {
+  final parsed = _splitDecimal(raw);
+  if (parsed == null) {
+    return '--';
+  }
+  final numeric = double.tryParse(raw!.trim())?.abs() ?? 0.0;
+  final maxDecimals = numeric > 0 && numeric < 0.01 ? 6 : 4;
+  return formatDecimal(raw, minDecimals: 0, maxDecimals: maxDecimals);
+}
+
+String formatTradeCount(int count) {
+  return count == 1 ? '1 trade' : '$count trades';
+}

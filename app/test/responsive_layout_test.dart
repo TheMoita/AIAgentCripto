@@ -102,7 +102,7 @@ void main() {
 
       await tester.tap(find.byKey(const Key('portfolio_seg_orders')));
       await tester.pumpAndSettle();
-      expect(find.text('SIGNAL'), findsOneWidget);
+      expect(find.text('Sinal'), findsOneWidget);
 
       await tester.tap(find.byKey(const Key('portfolio_seg_agent')));
       await tester.pumpAndSettle();

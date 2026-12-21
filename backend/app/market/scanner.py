@@ -61,7 +61,139 @@ _EXCLUDED_BASE_CURRENCIES = frozenset(
 )
 _LEVERAGED_SUFFIXES_LONG = ("UP", "DOWN", "BULL", "BEAR")
 _LEVERAGED_SUFFIXES_SHORT = ("3L", "3S", "5L", "5S")
-DEFAULT_SCANNER_PAIR_BLACKLIST: FrozenSet[str] = frozenset({"NVDAB/USDT"})
+DEFAULT_SCANNER_PAIR_BLACKLIST: FrozenSet[str] = frozenset({"NVDAB/USDT", "SOXLB/USDT"})
+
+# Explicit tokenized stocks / ETFs / RWA equities commonly listed as BASE/USDT on exchanges.
+# Never use a blind endswith("B") rule so crypto assets like BNB, ARB, SHIB remain eligible.
+_TOKENIZED_EQUITY_ETF_BASES: FrozenSet[str] = frozenset(
+    {
+        "SOXLB",
+        "NVDAB",
+        "TSLAB",
+        "AAPLB",
+        "AMZNB",
+        "MSFTB",
+        "METAB",
+        "GOOGLB",
+        "GOOGB",
+        "COINB",
+        "MSTRB",
+        "QQQB",
+        "SPYB",
+        "TQQQB",
+        "AMDB",
+        "PLTRB",
+        "NVDAX",
+        "TSLAX",
+        "AAPLX",
+        "AMZNX",
+        "MSFTX",
+        "METAX",
+        "GOOGLX",
+        "COINX",
+        "MSTRX",
+        "QQQX",
+        "SPYX",
+        "SOXLX",
+        "TQQQX",
+        "AMDX",
+        "PLTRX",
+        "NFLXB",
+        "NFLXX",
+        "INTCB",
+        "INTCX",
+        "CRCLB",
+        "CRCLX",
+        "HOODB",
+        "HOODX",
+        "SQQQB",
+        "SQQQX",
+        "UVXYB",
+        "GLDB",
+        "GLDX",
+        "SLVB",
+        "SLVX",
+        "IWMB",
+        "IWMX",
+        "ORCLB",
+        "ORCLX",
+        "AVGOB",
+        "AVGOX",
+        "ARMB",
+        "ARMX",
+        "UBERB",
+        "BABAB",
+        "BRKBB",
+        "CRWDB",
+        "PYPLB",
+        "JPMB",
+        "GSB",
+        "DISB",
+        "VOOB",
+        "VOOX",
+        "IVVB",
+        "DIAB",
+        "IBITB",
+    }
+)
+
+_NON_CRYPTO_TAGS = frozenset(
+    {
+        "stock",
+        "stocks",
+        "equity",
+        "equities",
+        "etf",
+        "etfs",
+        "tokenized_stock",
+        "tokenized_stocks",
+        "tokenized_equity",
+        "tokenized_equities",
+        "tradfi",
+        "rwa_equity",
+        "leveraged",
+    }
+)
+
+
+def _iter_tag_values(container: Any) -> Iterable[str]:
+    if not isinstance(container, dict):
+        return
+    for key in ("type", "category", "assetClass", "asset_class", "instrumentType"):
+        val = container.get(key)
+        if isinstance(val, str) and val.strip():
+            yield val.strip().lower()
+    for key in ("tags", "permissions"):
+        val = container.get(key)
+        if isinstance(val, (list, tuple, set)):
+            for item in val:
+                if isinstance(item, str) and item.strip():
+                    yield item.strip().lower()
+    info = container.get("info")
+    if isinstance(info, dict):
+        for key in ("type", "category", "assetClass", "asset_class", "instrumentType"):
+            val = info.get(key)
+            if isinstance(val, str) and val.strip():
+                yield val.strip().lower()
+        for key in ("tags", "permissions"):
+            val = info.get(key)
+            if isinstance(val, (list, tuple, set)):
+                for item in val:
+                    if isinstance(item, str) and item.strip():
+                        yield item.strip().lower()
+
+
+def _has_non_crypto_market_metadata(
+    ticker_data: Any = None,
+    market_meta: Optional[Dict[str, Any]] = None,
+) -> bool:
+    for meta in (ticker_data, market_meta):
+        if meta is None:
+            continue
+        for token in _iter_tag_values(meta):
+            if token in _NON_CRYPTO_TAGS or "stock" in token or "equity" in token or token == "etf":
+                return True
+    return False
 
 
 def _q8(value: Decimal) -> Decimal:
@@ -80,9 +212,12 @@ def _normalize_blacklist(pair_blacklist: Optional[Collection[str]]) -> FrozenSet
 
 
 def is_eligible_spot_usdt_symbol(
-    symbol: str, pair_blacklist: Optional[Collection[str]] = None
+    symbol: str,
+    pair_blacklist: Optional[Collection[str]] = None,
+    ticker_data: Any = None,
+    market_meta: Optional[Dict[str, Any]] = None,
 ) -> bool:
-    """Return True if symbol is a non-stablecoin, non-leveraged, non-blacklisted Spot BASE/USDT pair."""
+    """Return True if symbol is a non-stablecoin, non-leveraged, non-tokenized-equity Spot BASE/USDT pair."""
     raw = str(symbol).strip().upper()
     if ":" in raw or "/" not in raw:
         return False
@@ -96,7 +231,9 @@ def is_eligible_spot_usdt_symbol(
     effective_blacklist = _normalize_blacklist(pair_blacklist)
     if normalized_pair in effective_blacklist or base in effective_blacklist:
         return False
-    if base in _EXCLUDED_BASE_CURRENCIES:
+    if base in _EXCLUDED_BASE_CURRENCIES or base in _TOKENIZED_EQUITY_ETF_BASES:
+        return False
+    if _has_non_crypto_market_metadata(ticker_data=ticker_data, market_meta=market_meta):
         return False
     if len(base) >= 5 and base.endswith(_LEVERAGED_SUFFIXES_LONG):
         return False
@@ -259,10 +396,18 @@ class DynamicMarketScanner:
             if not isinstance(tickers_map, dict) or not tickers_map:
                 raise ValueError("Empty tickers map returned by exchange.")
 
+            exchange_obj = getattr(self._market_data, "_exchange", None)
+            loaded_markets = getattr(exchange_obj, "markets", None)
+            markets_map = loaded_markets if isinstance(loaded_markets, dict) else {}
+
             liquid_pairs: List[Tuple[str, Decimal]] = []
             for raw_symbol, raw_ticker in tickers_map.items():
+                market_meta = markets_map.get(raw_symbol)
                 if not is_eligible_spot_usdt_symbol(
-                    raw_symbol, pair_blacklist=self._pair_blacklist
+                    raw_symbol,
+                    pair_blacklist=self._pair_blacklist,
+                    ticker_data=raw_ticker,
+                    market_meta=market_meta if isinstance(market_meta, dict) else None,
                 ):
                     continue
                 if isinstance(raw_ticker, dict) and raw_ticker.get("active") is False:
