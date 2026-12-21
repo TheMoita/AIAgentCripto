@@ -112,6 +112,8 @@ void main() {
         200,
         scrollable: dashboardScrollable,
       );
+      await tester.drag(dashboardScrollable, const Offset(0, -160));
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('dashboard_position_BTC/USDT')));
       await tester.pumpAndSettle();
 

@@ -401,8 +401,8 @@ class DashboardScreen extends StatelessWidget {
                             StatusBadge(
                               label: tradingMode,
                               color: tradingMode == 'PAPER'
-                                  ? PhantomColors.accentStrong
-                                  : PhantomColors.warning,
+                                  ? const Color(0xFF60A5FA)
+                                  : PhantomColors.negative,
                             ),
                           ],
                         ),
@@ -1147,7 +1147,6 @@ class _SystemHealthStrip extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final isLive = summary.tradingMode.toUpperCase() == 'LIVE';
     final paused = summary.pauseNewEntries;
     final ageColor = _monitorAgeColor(summary.lastMonitorAgeSeconds);
     final shortModel = summary.activeLlmModel.isNotEmpty
@@ -1171,71 +1170,48 @@ class _SystemHealthStrip extends StatelessWidget {
         children: [
           Row(
             children: [
-              Container(
-                key: const Key('health_mode_badge'),
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                decoration: BoxDecoration(
-                  color: (isLive
-                          ? PhantomColors.negative
-                          : const Color(0xFF3B82F6))
-                      .withValues(alpha: isLive ? 0.22 : 0.16),
-                  borderRadius: BorderRadius.circular(999),
-                  border: Border.all(
-                    color: (isLive
-                            ? PhantomColors.negative
-                            : const Color(0xFF3B82F6))
-                        .withValues(alpha: 0.45),
-                  ),
-                ),
-                child: Text(
-                  summary.tradingMode.toUpperCase(),
-                  style: theme.textTheme.labelSmall?.copyWith(
-                    color: isLive
-                        ? PhantomColors.negative
-                        : const Color(0xFF60A5FA),
-                    fontWeight: FontWeight.w800,
-                    fontSize: 10.5,
-                  ),
+              Expanded(
+                child: Wrap(
+                  spacing: 6,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Text(
+                      shortModel,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: PhantomColors.textSecondary,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    if (summary.hasRecentFailover)
+                      Container(
+                        key: const Key('health_failover_badge'),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: PhantomColors.warning.withValues(alpha: 0.16),
+                          borderRadius: BorderRadius.circular(999),
+                          border: Border.all(
+                            color: PhantomColors.warning.withValues(alpha: 0.4),
+                          ),
+                        ),
+                        child: Text(
+                          'Failover',
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            color: PhantomColors.warning,
+                            fontWeight: FontWeight.w800,
+                            fontSize: 10,
+                          ),
+                        ),
+                      ),
+                  ],
                 ),
               ),
               const SizedBox(width: 8),
-              Flexible(
-                child: Text(
-                  shortModel,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: theme.textTheme.labelSmall?.copyWith(
-                    color: PhantomColors.textSecondary,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ),
-              if (summary.hasRecentFailover) ...[
-                const SizedBox(width: 6),
-                Container(
-                  key: const Key('health_failover_badge'),
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 6,
-                    vertical: 2,
-                  ),
-                  decoration: BoxDecoration(
-                    color: PhantomColors.warning.withValues(alpha: 0.16),
-                    borderRadius: BorderRadius.circular(999),
-                    border: Border.all(
-                      color: PhantomColors.warning.withValues(alpha: 0.4),
-                    ),
-                  ),
-                  child: Text(
-                    'Failover',
-                    style: theme.textTheme.labelSmall?.copyWith(
-                      color: PhantomColors.warning,
-                      fontWeight: FontWeight.w800,
-                      fontSize: 10,
-                    ),
-                  ),
-                ),
-              ],
-              const Spacer(),
               InkWell(
                 key: const Key('pause_entries_toggle'),
                 onTap: isTogglingPause ? null : onTogglePause,
