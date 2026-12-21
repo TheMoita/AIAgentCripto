@@ -67,6 +67,9 @@ jobs:
           distribution: temurin
           java-version: "17"
 
+      - name: Set up Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
@@ -141,13 +144,67 @@ jobs:
           echo "KEY_ALIAS=$KEY_ALIAS_VAL" >> "$GITHUB_ENV"
           echo "KEY_PASSWORD=$KEY_PASS" >> "$GITHUB_ENV"
 
+      - name: Configure Gradle Maven Central mirror
+        shell: bash
+        run: |
+          mkdir -p "${HOME}/.gradle/init.d"
+          cat <<'EOF' > "${HOME}/.gradle/init.d/maven-mirror.gradle"
+          def googleMavenCentralMirror = 'https://maven-central.storage-download.googleapis.com/maven2'
+
+          beforeSettings { settings ->
+              settings.pluginManagement.repositories {
+                  maven {
+                      name = 'GoogleMavenCentralMirror'
+                      url = uri(googleMavenCentralMirror)
+                  }
+              }
+              settings.dependencyResolutionManagement.repositories {
+                  maven {
+                      name = 'GoogleMavenCentralMirror'
+                      url = uri(googleMavenCentralMirror)
+                  }
+              }
+          }
+
+          allprojects {
+              buildscript {
+                  repositories {
+                      maven {
+                          name = 'GoogleMavenCentralMirror'
+                          url = uri(googleMavenCentralMirror)
+                      }
+                  }
+              }
+              repositories {
+                  maven {
+                      name = 'GoogleMavenCentralMirror'
+                      url = uri(googleMavenCentralMirror)
+                  }
+              }
+          }
+          EOF
+
       - name: Build Android Release APK
         working-directory: app
+        shell: bash
         run: |
           flutter pub get
-          flutter build apk --release \
-            --build-name="${{ steps.meta.outputs.version_name }}" \
-            --build-number="${{ steps.meta.outputs.build_number }}"
+          max_attempts=3
+          delay_seconds=15
+          for attempt in 1 2 3; do
+            echo "Building Android Release APK (attempt ${attempt}/${max_attempts})..."
+            if flutter build apk --release \
+              --build-name="${{ steps.meta.outputs.version_name }}" \
+              --build-number="${{ steps.meta.outputs.build_number }}"; then
+              exit 0
+            fi
+            if [ "${attempt}" -lt "${max_attempts}" ]; then
+              echo "Build failed; retrying in ${delay_seconds}s..."
+              sleep "${delay_seconds}"
+              delay_seconds=$((delay_seconds * 2))
+            fi
+          done
+          exit 1
 
       - name: Package APK, SHA-256 and release manifest
         shell: bash
