@@ -150,6 +150,14 @@ jobs:
           mkdir -p "${HOME}/.gradle/init.d"
           cat <<'EOF' > "${HOME}/.gradle/init.d/maven-mirror.gradle"
           def googleMavenCentralMirror = 'https://maven-central.storage-download.googleapis.com/maven2'
+          def rewriteCentralToMirror = { repo ->
+              if (repo instanceof MavenArtifactRepository) {
+                  def urlStr = repo.url?.toString()
+                  if (urlStr != null && (urlStr.startsWith('https://repo.maven.apache.org/maven2') || urlStr.startsWith('https://repo1.maven.org/maven2'))) {
+                      repo.setUrl(googleMavenCentralMirror)
+                  }
+              }
+          }
 
           beforeSettings { settings ->
               settings.pluginManagement.repositories {
@@ -158,12 +166,11 @@ jobs:
                       url = uri(googleMavenCentralMirror)
                   }
               }
-              settings.dependencyResolutionManagement.repositories {
-                  maven {
-                      name = 'GoogleMavenCentralMirror'
-                      url = uri(googleMavenCentralMirror)
-                  }
-              }
+          }
+
+          settingsEvaluated { settings ->
+              settings.pluginManagement.repositories.all(rewriteCentralToMirror)
+              settings.dependencyResolutionManagement.repositories.all(rewriteCentralToMirror)
           }
 
           allprojects {
@@ -174,13 +181,9 @@ jobs:
                           url = uri(googleMavenCentralMirror)
                       }
                   }
+                  repositories.all(rewriteCentralToMirror)
               }
-              repositories {
-                  maven {
-                      name = 'GoogleMavenCentralMirror'
-                      url = uri(googleMavenCentralMirror)
-                  }
-              }
+              repositories.all(rewriteCentralToMirror)
           }
           EOF
 
