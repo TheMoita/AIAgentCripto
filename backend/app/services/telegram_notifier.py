@@ -214,6 +214,21 @@ class TelegramNotifier:
         )
         return self.send(text)
 
+    def notify_pause_changed(self, paused: bool, trading_mode: str) -> bool:
+        """Notify discretely when new entries are paused or resumed."""
+        safe_mode = html.escape(str(trading_mode))
+        if paused:
+            text = (
+                f"⏸️ <b>CAIA: Novas Entradas Pausadas</b> [<code>{safe_mode}</code>]\n"
+                "• Monitor de SL/TP e gestão de posições abertas continuam ativos."
+            )
+        else:
+            text = (
+                f"▶️ <b>CAIA: Novas Entradas Retomadas</b> [<code>{safe_mode}</code>]\n"
+                "• O agente volta a avaliar oportunidades de compra."
+            )
+        return self.send(text)
+
 
 def notify_execution_result(
     notifier: Optional[TelegramNotifier],

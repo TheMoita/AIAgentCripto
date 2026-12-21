@@ -47,6 +47,14 @@ class DuplicateSignalOrderError(BrokerExecutionError):
     """Raised when an order already exists for the given signal_id (idempotency)."""
 
 
+class PositionNotFoundError(BrokerExecutionError):
+    """Raised when a requested position_id does not exist."""
+
+
+class PositionAlreadyClosedError(BrokerExecutionError):
+    """Raised when attempting to close a position that is no longer OPEN."""
+
+
 class OrderRequest(BaseModel):
     """Spot order submission request passed to an ExecutionBroker."""
 
@@ -61,6 +69,7 @@ class OrderRequest(BaseModel):
     take_profit_price: Optional[Decimal] = Field(default=None, gt=Decimal("0"))
     signal_id: Optional[str] = None
     trigger_source: Literal["SIGNAL", "STOP_LOSS", "TAKE_PROFIT", "MANUAL"] = "SIGNAL"
+    universe_source: Optional[Literal["WHITELIST", "SCANNER"]] = None
     client_order_id: Optional[str] = None
 
     @field_validator("symbol")

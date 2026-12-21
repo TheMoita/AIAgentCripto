@@ -226,6 +226,10 @@ class TradingAgentRunner:
                     "timeframe": timeframe,
                     "daily_llm_calls": used_daily_calls,
                     "max_daily_llm_calls": self._settings.max_daily_llm_calls,
+                    "trigger": {
+                        "source": trigger_source,
+                        "reason": trigger_reason,
+                    },
                 },
                 raw_output_text=None,
                 error_message=skip_msg,

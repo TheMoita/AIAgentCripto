@@ -10,13 +10,19 @@ class FakeTradingApiService implements TradingApiService {
     List<SignalItem>? initialSignals,
     List<OrderItem>? initialOrders,
     List<AgentRunItem>? initialAgentRuns,
+    AgentStatusData? initialAgentStatus,
+    SystemHealthSummary? initialSystemHealth,
+    PortfolioAnalyticsData? initialAnalytics,
   })  : health = initialHealth ?? defaultHealth(),
         botConfig = initialConfig ?? defaultBotConfig(),
         portfolio = initialPortfolio ?? defaultPortfolio(),
         calendarByMonth = calendarByMonth ?? <String, PnlCalendarData>{},
         signals = initialSignals ?? defaultSignals(),
         orders = initialOrders ?? defaultOrders(),
-        agentRuns = initialAgentRuns ?? defaultAgentRuns();
+        agentRuns = initialAgentRuns ?? defaultAgentRuns(),
+        agentStatus = initialAgentStatus ?? defaultAgentStatus(),
+        systemHealth = initialSystemHealth ?? defaultSystemHealth(),
+        analytics = initialAnalytics ?? defaultAnalytics();
 
   HealthStatus health;
   BotConfig botConfig;
@@ -25,11 +31,20 @@ class FakeTradingApiService implements TradingApiService {
   List<SignalItem> signals;
   List<OrderItem> orders;
   List<AgentRunItem> agentRuns;
+  AgentStatusData? agentStatus;
+  SystemHealthSummary? systemHealth;
+  PortfolioAnalyticsData? analytics;
 
   Object? approveError;
   Object? rejectError;
   Object? killSwitchError;
   Object? portfolioError;
+  Object? agentStatusError;
+  Object? systemHealthError;
+  Object? analyticsError;
+  Object? closePositionError;
+  int? lastAnalyticsDays;
+  String? lastClosedPositionId;
   String nextCycleTriggerStatus = 'started';
 
   final List<String> calls = [];
@@ -227,6 +242,78 @@ class FakeTradingApiService implements TradingApiService {
           createdAt: DateTime.utc(2026, 12, 8, 12, 0),
         ),
       ];
+
+  static AgentStatusData defaultAgentStatus() => const AgentStatusData(
+        hybridTrigger: HybridTriggerStatus(
+          enabled: true,
+          triggersUsedToday: 0,
+          maxTriggersPerDay: 8,
+          priceChangePctThreshold: 3.0,
+          windowMinutes: 60,
+          cooldownMinutes: 120,
+        ),
+        slCooldowns: [],
+      );
+
+  static SystemHealthSummary defaultSystemHealth({
+    String tradingMode = 'PAPER',
+    bool pauseNewEntries = false,
+    bool hasRecentFailover = false,
+    int? lastMonitorAgeSeconds = 22,
+  }) =>
+      SystemHealthSummary(
+        tradingMode: tradingMode,
+        pauseNewEntries: pauseNewEntries,
+        nextCycleAt: DateTime.utc(2026, 12, 21, 12, 1),
+        lastMonitorTickAt: DateTime.utc(2026, 12, 21, 10, 0),
+        lastMonitorAgeSeconds: lastMonitorAgeSeconds,
+        activeLlmProvider: 'gemini',
+        activeLlmModel: hasRecentFailover
+            ? 'gemini-4-hydrogen'
+            : 'gemini-3.5-flash-lite',
+        hasRecentFailover: hasRecentFailover,
+        recentFailover: hasRecentFailover
+            ? RecentFailoverInfo(
+                primaryModel: 'gemini-3.5-flash-lite',
+                fallbackModel: 'gemini-4-hydrogen',
+                occurredAt: DateTime.utc(2026, 12, 21, 9, 30),
+              )
+            : null,
+      );
+
+  static PortfolioAnalyticsData defaultAnalytics() =>
+      const PortfolioAnalyticsData(
+        days: 30,
+        totalClosedTrades: 0,
+        winCount: 0,
+        lossCount: 0,
+        totalRealizedPnlQuote: '0.00000000',
+        winRatePct: '0.00',
+        profitFactor: null,
+        totalFeesQuote: '0.00000000',
+        avgSlippagePct: null,
+        avgSlippageBps: null,
+        bySymbol: [],
+        bySource: [
+          SourceAnalyticsItem(
+            source: 'WHITELIST',
+            tradeCount: 0,
+            winCount: 0,
+            lossCount: 0,
+            winRatePct: '0.00',
+            totalPnlQuote: '0.00000000',
+          ),
+          SourceAnalyticsItem(
+            source: 'SCANNER',
+            tradeCount: 0,
+            winCount: 0,
+            lossCount: 0,
+            winRatePct: '0.00',
+            totalPnlQuote: '0.00000000',
+          ),
+        ],
+        byExitReason: [],
+      );
 
   @override
   void updateConnection({
@@ -459,6 +546,94 @@ class FakeTradingApiService implements TradingApiService {
       limit: limit,
       offset: offset,
     );
+  }
+
+  @override
+  Future<AgentStatusData> getAgentStatus() async {
+    calls.add('getAgentStatus');
+    final err = agentStatusError;
+    if (err != null) {
+      throw err;
+    }
+    return agentStatus ?? defaultAgentStatus();
+  }
+
+  @override
+  Future<PauseControlResult> setPauseNewEntries({required bool paused}) async {
+    calls.add('setPauseNewEntries:$paused');
+    if (systemHealth != null) {
+      systemHealth = systemHealth!.copyWith(pauseNewEntries: paused);
+    }
+    botConfig = BotConfig(
+      tradingMode: botConfig.tradingMode,
+      marketType: botConfig.marketType,
+      exchangeId: botConfig.exchangeId,
+      killSwitch: botConfig.killSwitch,
+      killSwitchReason: botConfig.killSwitchReason,
+      pauseNewEntries: paused,
+      cycleRunning: botConfig.cycleRunning,
+      riskConfig: botConfig.riskConfig,
+    );
+    return PauseControlResult(
+      pauseNewEntries: paused,
+      tradingMode: botConfig.tradingMode,
+      updatedAt: DateTime.utc(2026, 12, 21, 10, 5),
+    );
+  }
+
+  @override
+  Future<ManualClosePositionResult> closePosition(String positionId) async {
+    calls.add('closePosition:$positionId');
+    lastClosedPositionId = positionId;
+    final err = closePositionError;
+    if (err != null) {
+      throw err;
+    }
+    final remaining = portfolio.openPositions
+        .where((p) => p.positionId != positionId)
+        .toList();
+    final closed = portfolio.openPositions.firstWhere(
+      (p) => p.positionId == positionId,
+    );
+    portfolio = PortfolioSummary(
+      balance: portfolio.balance,
+      openPositions: remaining,
+    );
+    return ManualClosePositionResult(
+      positionId: positionId,
+      symbol: closed.symbol,
+      status: 'CLOSED',
+      closeReason: 'MANUAL',
+      orderId: 'ord-manual-1',
+      quantity: closed.quantity,
+      exitPrice: closed.currentPrice,
+      fee: '0.05000000',
+      realizedPnlQuote: closed.unrealizedPnlQuote,
+      realizedPnlPct: '2.90',
+      closedAt: DateTime.utc(2026, 12, 21, 10, 10),
+      balance: portfolio.balance,
+    );
+  }
+
+  @override
+  Future<SystemHealthSummary> getSystemHealthSummary() async {
+    calls.add('getSystemHealthSummary');
+    final err = systemHealthError;
+    if (err != null) {
+      throw err;
+    }
+    return systemHealth ?? defaultSystemHealth();
+  }
+
+  @override
+  Future<PortfolioAnalyticsData> getPortfolioAnalytics({int? days}) async {
+    calls.add('getPortfolioAnalytics:${days ?? "all"}');
+    lastAnalyticsDays = days;
+    final err = analyticsError;
+    if (err != null) {
+      throw err;
+    }
+    return analytics ?? defaultAnalytics();
   }
 
   @override

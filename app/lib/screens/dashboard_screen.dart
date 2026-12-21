@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../core/formatters.dart';
 import '../core/theme/phantom_theme.dart';
 import '../models/portfolio_summary.dart';
+import '../models/system_health_summary.dart';
 import '../state/app_controller.dart';
 import '../widgets/state_views.dart';
 import '../widgets/status_badge.dart';
@@ -147,6 +148,62 @@ class DashboardScreen extends StatelessWidget {
       enabled: targetEnabled,
       reason: reason.isEmpty ? null : reason,
     );
+    if (!context.mounted) {
+      return;
+    }
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(feedback.message),
+        backgroundColor: feedback.success ? null : PhantomColors.negative,
+      ),
+    );
+  }
+
+  Future<void> _confirmPauseToggle(
+    BuildContext context, {
+    required bool targetPaused,
+  }) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        backgroundColor: PhantomColors.surface,
+        title: Text(
+          targetPaused ? 'Pausar novas entradas?' : 'Retomar novas entradas?',
+          style: const TextStyle(
+            fontWeight: FontWeight.w800,
+            color: PhantomColors.textPrimary,
+          ),
+        ),
+        content: Text(
+          targetPaused
+              ? 'O agente deixará de abrir novas posições (BUY). O monitor de SL/TP de 60s e a gestão de posições abertas continuam 100% ativos.'
+              : 'O agente volta a avaliar e abrir novas entradas (BUY) respeitando todas as regras de risco.',
+          style: const TextStyle(
+            color: PhantomColors.textSecondary,
+            height: 1.4,
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Cancelar'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            style: FilledButton.styleFrom(
+              backgroundColor:
+                  targetPaused ? PhantomColors.warning : PhantomColors.positive,
+              foregroundColor: PhantomColors.background,
+            ),
+            child: Text(targetPaused ? 'Pausar' : 'Retomar'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !context.mounted) {
+      return;
+    }
+    final feedback = await controller.togglePauseNewEntries(paused: targetPaused);
     if (!context.mounted) {
       return;
     }
@@ -354,6 +411,19 @@ class DashboardScreen extends StatelessWidget {
                   ],
                 ),
 
+                if (controller.isConfigured &&
+                    controller.systemHealth != null) ...[
+                  const SizedBox(height: 10),
+                  _SystemHealthStrip(
+                    summary: controller.systemHealth!,
+                    isTogglingPause: controller.isTogglingPause,
+                    onTogglePause: () => _confirmPauseToggle(
+                      context,
+                      targetPaused: !controller.systemHealth!.pauseNewEntries,
+                    ),
+                  ),
+                ],
+
                 if (controller.updateCheck?.hasUpdate == true &&
                     controller.updateCheck?.latestRelease != null) ...[
                   const SizedBox(height: 14),
@@ -419,7 +489,7 @@ class DashboardScreen extends StatelessWidget {
                 ],
 
                 // 2. Hero Balance Block
-                const SizedBox(height: 22),
+                const SizedBox(height: 16),
                 Column(
                   children: [
                     const Text(
@@ -1021,6 +1091,229 @@ class _DashboardPositionTile extends StatelessWidget {
             ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+class _SystemHealthStrip extends StatelessWidget {
+  const _SystemHealthStrip({
+    required this.summary,
+    required this.isTogglingPause,
+    required this.onTogglePause,
+  });
+
+  final SystemHealthSummary summary;
+  final bool isTogglingPause;
+  final VoidCallback onTogglePause;
+
+  String _formatNextCycle(DateTime? dt, bool paused) {
+    if (paused) {
+      return 'Próx. 4h: Pausado';
+    }
+    if (dt == null) {
+      return 'Próx. 4h: --';
+    }
+    final local = dt.toLocal();
+    final hh = local.hour.toString().padLeft(2, '0');
+    final mm = local.minute.toString().padLeft(2, '0');
+    return 'Próx. 4h: $hh:$mm';
+  }
+
+  String _formatMonitorAge(int? ageSeconds) {
+    if (ageSeconds == null) {
+      return 'Monitor: --';
+    }
+    if (ageSeconds < 60) {
+      return 'Monitor: há ${ageSeconds}s';
+    }
+    final mins = ageSeconds ~/ 60;
+    return 'Monitor: há ${mins}m';
+  }
+
+  Color _monitorAgeColor(int? ageSeconds) {
+    if (ageSeconds == null) {
+      return PhantomColors.textSecondary;
+    }
+    if (ageSeconds > 300) {
+      return PhantomColors.negative;
+    }
+    if (ageSeconds > 150) {
+      return PhantomColors.warning;
+    }
+    return PhantomColors.textSecondary;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final isLive = summary.tradingMode.toUpperCase() == 'LIVE';
+    final paused = summary.pauseNewEntries;
+    final ageColor = _monitorAgeColor(summary.lastMonitorAgeSeconds);
+    final shortModel = summary.activeLlmModel.isNotEmpty
+        ? summary.activeLlmModel
+        : summary.activeLlmProvider;
+
+    return Container(
+      key: const Key('system_health_strip'),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: PhantomColors.surface,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(
+          color: paused
+              ? PhantomColors.warning.withValues(alpha: 0.35)
+              : PhantomColors.subtleBorder,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                key: const Key('health_mode_badge'),
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                decoration: BoxDecoration(
+                  color: (isLive
+                          ? PhantomColors.negative
+                          : const Color(0xFF3B82F6))
+                      .withValues(alpha: isLive ? 0.22 : 0.16),
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(
+                    color: (isLive
+                            ? PhantomColors.negative
+                            : const Color(0xFF3B82F6))
+                        .withValues(alpha: 0.45),
+                  ),
+                ),
+                child: Text(
+                  summary.tradingMode.toUpperCase(),
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: isLive
+                        ? PhantomColors.negative
+                        : const Color(0xFF60A5FA),
+                    fontWeight: FontWeight.w800,
+                    fontSize: 10.5,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Flexible(
+                child: Text(
+                  shortModel,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: PhantomColors.textSecondary,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              if (summary.hasRecentFailover) ...[
+                const SizedBox(width: 6),
+                Container(
+                  key: const Key('health_failover_badge'),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    color: PhantomColors.warning.withValues(alpha: 0.16),
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(
+                      color: PhantomColors.warning.withValues(alpha: 0.4),
+                    ),
+                  ),
+                  child: Text(
+                    'Failover',
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      color: PhantomColors.warning,
+                      fontWeight: FontWeight.w800,
+                      fontSize: 10,
+                    ),
+                  ),
+                ),
+              ],
+              const Spacer(),
+              InkWell(
+                key: const Key('pause_entries_toggle'),
+                onTap: isTogglingPause ? null : onTogglePause,
+                borderRadius: BorderRadius.circular(999),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 9,
+                    vertical: 4,
+                  ),
+                  decoration: BoxDecoration(
+                    color: (paused
+                            ? PhantomColors.warning
+                            : PhantomColors.positive)
+                        .withValues(alpha: 0.15),
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(
+                      color: (paused
+                              ? PhantomColors.warning
+                              : PhantomColors.positive)
+                          .withValues(alpha: 0.4),
+                    ),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        paused
+                            ? Icons.pause_circle_outline_rounded
+                            : Icons.play_circle_outline_rounded,
+                        size: 13,
+                        color: paused
+                            ? PhantomColors.warning
+                            : PhantomColors.positive,
+                      ),
+                      const SizedBox(width: 4),
+                      Text(
+                        paused ? 'Entradas Pausadas' : 'Ativo',
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: paused
+                              ? PhantomColors.warning
+                              : PhantomColors.positive,
+                          fontWeight: FontWeight.w700,
+                          fontSize: 10.5,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 5),
+          Wrap(
+            spacing: 12,
+            runSpacing: 2,
+            children: [
+              Text(
+                _formatNextCycle(summary.nextCycleAt, paused),
+                style: tabularStyle(
+                  theme.textTheme.labelSmall,
+                  color: PhantomColors.textSecondary,
+                  fontSize: 10.5,
+                ),
+              ),
+              Text(
+                _formatMonitorAge(summary.lastMonitorAgeSeconds),
+                style: tabularStyle(
+                  theme.textTheme.labelSmall,
+                  color: ageColor,
+                  fontWeight: (summary.lastMonitorAgeSeconds ?? 0) > 150
+                      ? FontWeight.w700
+                      : FontWeight.w500,
+                  fontSize: 10.5,
+                ),
+              ),
+            ],
+          ),
+        ],
       ),
     );
   }

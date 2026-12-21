@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import '../core/formatters.dart';
 
 class AgentRunItem {
@@ -16,6 +18,10 @@ class AgentRunItem {
     this.rawOutputText,
     this.errorMessage,
     this.signalId,
+    this.triggerSource = 'scheduled',
+    this.triggerReason,
+    this.signalAction,
+    this.signalStatus,
     this.createdAt,
   });
 
@@ -33,9 +39,63 @@ class AgentRunItem {
   final String? rawOutputText;
   final String? errorMessage;
   final String? signalId;
+  final String triggerSource;
+  final String? triggerReason;
+  final String? signalAction;
+  final String? signalStatus;
   final DateTime? createdAt;
 
+  bool get isHybridEvent => triggerSource == 'hybrid_event';
+
+  bool get isError => status != 'SUCCESS' && status != 'SKIPPED';
+
+  bool get isTrade {
+    final normalizedAction = signalAction?.trim().toUpperCase();
+    if (normalizedAction == 'BUY' || normalizedAction == 'SELL') {
+      return true;
+    }
+    if (normalizedAction != null && normalizedAction.isNotEmpty) {
+      return false;
+    }
+    final raw = rawOutputText?.trim();
+    if (raw == null || raw.isEmpty) {
+      return false;
+    }
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map<String, dynamic>) {
+        final action = decoded['action']?.toString().trim().toUpperCase();
+        return action == 'BUY' || action == 'SELL';
+      }
+    } catch (_) {
+      return false;
+    }
+    return false;
+  }
+
   factory AgentRunItem.fromJson(Map<String, dynamic> json) {
+    final rawCtx = json['input_context_json'];
+    final ctxTrigger = rawCtx is Map<String, dynamic> &&
+            rawCtx['trigger'] is Map<String, dynamic>
+        ? rawCtx['trigger'] as Map<String, dynamic>
+        : const <String, dynamic>{};
+
+    final topSource = json['trigger_source']?.toString().trim();
+    final ctxSource = ctxTrigger['source']?.toString().trim();
+    final resolvedSource = (topSource != null && topSource.isNotEmpty)
+        ? topSource
+        : (ctxSource != null && ctxSource.isNotEmpty)
+            ? ctxSource
+            : 'scheduled';
+
+    final topReason = json['trigger_reason']?.toString().trim();
+    final ctxReason = ctxTrigger['reason']?.toString().trim();
+    final resolvedReason = (topReason != null && topReason.isNotEmpty)
+        ? topReason
+        : (ctxReason != null && ctxReason.isNotEmpty)
+            ? ctxReason
+            : null;
+
     return AgentRunItem(
       id: (json['id'] ?? '').toString(),
       symbol: (json['symbol'] ?? '').toString(),
@@ -51,6 +111,10 @@ class AgentRunItem {
       rawOutputText: json['raw_output_text']?.toString(),
       errorMessage: json['error_message']?.toString(),
       signalId: json['signal_id']?.toString(),
+      triggerSource: resolvedSource,
+      triggerReason: resolvedReason,
+      signalAction: json['signal_action']?.toString(),
+      signalStatus: json['signal_status']?.toString(),
       createdAt: parseUtcDateTime(json['created_at']),
     );
   }

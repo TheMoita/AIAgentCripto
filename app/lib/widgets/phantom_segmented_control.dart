@@ -48,7 +48,7 @@ class PhantomSegmentedControl<T> extends StatelessWidget {
               child: AnimatedContainer(
                 duration: const Duration(milliseconds: 200),
                 curve: Curves.easeOutCubic,
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 9),
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 9),
                 decoration: BoxDecoration(
                   color: isSelected
                       ? PhantomColors.segmentActive
@@ -60,17 +60,19 @@ class PhantomSegmentedControl<T> extends StatelessWidget {
                         )
                       : Border.all(color: Colors.transparent),
                 ),
-                child: Text(
-                  option.label,
-                  textAlign: TextAlign.center,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 12.5,
-                    fontWeight: isSelected ? FontWeight.w700 : FontWeight.w500,
-                    color: isSelected
-                        ? PhantomColors.accent
-                        : PhantomColors.textSecondary,
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Text(
+                    option.label,
+                    textAlign: TextAlign.center,
+                    maxLines: 1,
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: isSelected ? FontWeight.w700 : FontWeight.w500,
+                      color: isSelected
+                          ? PhantomColors.accent
+                          : PhantomColors.textSecondary,
+                    ),
                   ),
                 ),
               ),

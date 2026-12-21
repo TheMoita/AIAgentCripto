@@ -112,6 +112,7 @@ class TradingScheduler:
         self._hybrid_dispatcher = hybrid_dispatcher
         self._last_regular_cycle_at: Optional[datetime] = None
         self._next_regular_cycle_at: Optional[datetime] = None
+        self._last_monitor_tick_at: Optional[datetime] = None
 
         self._monitor_lock = threading.Lock()
         self._analysis_lock = threading.Lock()
@@ -125,6 +126,22 @@ class TradingScheduler:
     @property
     def is_analysis_running(self) -> bool:
         return self._analysis_lock.locked()
+
+    @property
+    def hybrid_trigger(self) -> HybridTriggerDetector:
+        return self._hybrid_trigger
+
+    @property
+    def last_monitor_tick_at(self) -> Optional[datetime]:
+        return self._last_monitor_tick_at
+
+    @property
+    def next_regular_cycle_at(self) -> Optional[datetime]:
+        return self._next_regular_cycle_at
+
+    @property
+    def monitor_lock(self) -> threading.Lock:
+        return self._monitor_lock
 
     def validate_analysis_symbol(self, symbol: Optional[str]) -> Optional[str]:
         """Validate requested symbol against bot_config universe before background scheduling."""
@@ -315,10 +332,12 @@ class TradingScheduler:
                     open_position_symbols=current_open_pos_syms,
                     last_stop_loss_timestamps=last_sl_timestamps,
                     sl_cooldown_hours=int(bot_config.sl_cooldown_hours),
+                    pause_new_entries=bool(bot_config.pause_new_entries),
                 )
                 for event in hybrid_events:
                     self._dispatch_hybrid_event(event)
 
+                self._last_monitor_tick_at = eval_now
                 return MonitorCycleResult(
                     skipped_locked=False,
                     expired_signals_count=expired_count,
@@ -522,6 +541,53 @@ class TradingScheduler:
                     timeframe=target_timeframe,
                     items=outcomes,
                 )
+
+            if bot_config.pause_new_entries:
+                active_symbols: List[str] = []
+                for sym in target_symbols:
+                    if sym in open_pos_set:
+                        active_symbols.append(sym)
+                        continue
+                    logger.info(
+                        "Analysis skipped for %s: skipped: new entries paused",
+                        sym,
+                    )
+                    run_row = AgentRunRow(
+                        symbol=sym,
+                        timeframe=target_timeframe,
+                        provider=self._agent_runner.provider_name,
+                        model_name=self._agent_runner.model_name,
+                        status="SKIPPED",
+                        latency_ms=0,
+                        input_context_json={
+                            "symbol": sym,
+                            "timeframe": target_timeframe,
+                            "pause_new_entries": True,
+                            "trigger": {
+                                "source": trigger_source,
+                                "reason": trigger_reason,
+                            },
+                        },
+                        raw_output_text=None,
+                        error_message="Skipped: new entries paused.",
+                        signal_id=None,
+                        created_at=eval_now,
+                    )
+                    session.add(run_row)
+                    session.flush()
+                    outcomes.append(
+                        AgentRunOutcome(
+                            agent_run_id=run_row.id,
+                            symbol=sym,
+                            timeframe=target_timeframe,
+                            provider=run_row.provider,
+                            model_name=run_row.model_name,
+                            status=run_row.status,
+                            latency_ms=0,
+                            error_message=run_row.error_message,
+                        )
+                    )
+                target_symbols = active_symbols
 
             session.commit()
             cycle_degraded_models: Set[str] = set()

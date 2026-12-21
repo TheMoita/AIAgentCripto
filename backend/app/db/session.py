@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import Engine, create_engine, event, select
+from sqlalchemy import Engine, create_engine, event, inspect, select, text
 from sqlalchemy.engine.url import make_url
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -21,6 +21,31 @@ def ensure_sqlite_parent_dir(database_url: str) -> None:
         Path(url.database).expanduser().resolve().parent.mkdir(
             parents=True, exist_ok=True
         )
+
+
+def ensure_additive_schema_columns(engine: Engine) -> None:
+    """Idempotently add non-destructive columns introduced after Alembic 0005."""
+    inspector = inspect(engine)
+    table_names = set(inspector.get_table_names())
+    stmts = []
+    if "bot_config" in table_names:
+        bot_cols = {col["name"] for col in inspector.get_columns("bot_config")}
+        if "pause_new_entries" not in bot_cols:
+            stmts.append(
+                "ALTER TABLE bot_config "
+                "ADD COLUMN pause_new_entries BOOLEAN NOT NULL DEFAULT 0"
+            )
+    if "paper_positions" in table_names:
+        pos_cols = {col["name"] for col in inspector.get_columns("paper_positions")}
+        if "universe_source" not in pos_cols:
+            stmts.append(
+                "ALTER TABLE paper_positions "
+                "ADD COLUMN universe_source VARCHAR(16)"
+            )
+    if stmts:
+        with engine.begin() as conn:
+            for stmt in stmts:
+                conn.execute(text(stmt))
 
 
 def create_db_engine(database_url: str) -> Engine:
@@ -41,9 +66,12 @@ def create_db_engine(database_url: str) -> Engine:
             cursor.execute("PRAGMA busy_timeout=5000")
             cursor.close()
 
+        ensure_additive_schema_columns(engine)
         return engine
 
-    return create_engine(database_url, pool_pre_ping=True)
+    engine = create_engine(database_url, pool_pre_ping=True)
+    ensure_additive_schema_columns(engine)
+    return engine
 
 
 def create_session_factory(engine: Engine) -> sessionmaker:
@@ -86,6 +114,7 @@ def ensure_bot_config(session: Session, settings: "Settings") -> BotConfigRow:
         scanner_max_candidates=settings.scanner_max_candidates,
         scanner_min_volume_usdt=settings.scanner_min_volume_usdt,
         kill_switch=settings.kill_switch,
+        pause_new_entries=False,
         updated_by="auto_seed",
     )
     session.add(row)

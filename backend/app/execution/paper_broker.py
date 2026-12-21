@@ -29,6 +29,8 @@ from app.execution.base import (
     MarkToMarketReport,
     OpenPositionView,
     OrderRequest,
+    PositionAlreadyClosedError,
+    PositionNotFoundError,
     BalanceSnapshot,
 )
 from app.market_data import TickerQuote
@@ -123,6 +125,51 @@ class PaperBroker(ExecutionBroker):
         """List all OPEN paper Spot positions valued against provided tickers (or entry_price)."""
         with self._session_scope(session) as db:
             return self._build_open_position_views(db, tickers or {})
+
+    def close_position_by_id(
+        self,
+        position_id: str,
+        ticker: TickerQuote,
+        trigger_source: str = "MANUAL",
+        close_reason: str = "MANUAL",
+        session: Optional[Session] = None,
+        now: Optional[datetime] = None,
+    ) -> Tuple[ExecutionResult, BalanceSnapshot]:
+        """Close one specific OPEN Spot position by ID and return (ExecutionResult, BalanceSnapshot)."""
+        exec_now = now or _utcnow()
+        if exec_now.tzinfo is None:
+            exec_now = exec_now.replace(tzinfo=timezone.utc)
+        else:
+            exec_now = exec_now.astimezone(timezone.utc)
+
+        with self._session_scope(session) as db:
+            pos = db.get(PaperPositionRow, position_id)
+            if pos is None:
+                raise PositionNotFoundError(f"Position '{position_id}' not found.")
+            if pos.status != "OPEN":
+                raise PositionAlreadyClosedError(
+                    f"Position '{position_id}' is already closed."
+                )
+            if pos.symbol != ticker.symbol:
+                raise BrokerExecutionError(
+                    f"Ticker symbol '{ticker.symbol}' does not match position symbol '{pos.symbol}'."
+                )
+
+            account = ensure_paper_account(db, self._settings)
+            tickers_map = {ticker.symbol: ticker}
+            self._roll_daily_window_if_needed(account, db, tickers_map, exec_now)
+            result = self._close_specific_position(
+                db=db,
+                account=account,
+                pos=pos,
+                ticker=ticker,
+                trigger_source=trigger_source,
+                close_reason=close_reason,
+                exec_now=exec_now,
+            )
+            self._create_snapshot(db, account, tickers_map, exec_now)
+            balance = self._compute_balance_snapshot(db, account, tickers_map)
+            return result, balance
 
     def evaluate_open_positions(
         self,
@@ -273,6 +320,7 @@ class PaperBroker(ExecutionBroker):
                 "simulated": True,
                 "slippage_rate": str(self.slippage_rate),
                 "fee_rate": str(self.fee_rate),
+                "expected_price": str(ticker.ask),
                 "ask": str(ticker.ask),
             },
             submitted_at=exec_now,
@@ -293,6 +341,7 @@ class PaperBroker(ExecutionBroker):
             stop_loss_price=request.stop_loss_price,
             take_profit_price=request.take_profit_price,
             opened_order_id=order.id,
+            universe_source=request.universe_source,
             opened_at=exec_now,
         )
         db.add(position)
@@ -396,6 +445,7 @@ class PaperBroker(ExecutionBroker):
                 "simulated": True,
                 "slippage_rate": str(self.slippage_rate),
                 "fee_rate": str(self.fee_rate),
+                "expected_price": str(ticker.bid),
                 "bid": str(ticker.bid),
             },
             submitted_at=exec_now,
@@ -454,6 +504,7 @@ class PaperBroker(ExecutionBroker):
                     opened_order_id=pos.opened_order_id,
                     closed_order_id=order.id,
                     close_reason=close_reason,
+                    universe_source=pos.universe_source,
                     exit_price=fill_price,
                     realized_pnl_quote=slice_pnl,
                     opened_at=pos.opened_at,
@@ -533,6 +584,8 @@ class PaperBroker(ExecutionBroker):
             exchange_response={
                 "simulated": True,
                 "trigger_source": trigger_source,
+                "manual_close": trigger_source == "MANUAL",
+                "expected_price": str(ticker.bid),
                 "bid": str(ticker.bid),
             },
             submitted_at=exec_now,

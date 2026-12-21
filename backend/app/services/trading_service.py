@@ -3,7 +3,7 @@
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 import logging
-from typing import Any, Collection, Dict, List, Optional, Tuple
+from typing import Any, Collection, Dict, List, Literal, Optional, Tuple
 
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -21,6 +21,7 @@ from app.models import (
     PortfolioState,
     RiskConfig,
     RiskDecision,
+    RiskViolationCode,
     SignalStatus,
     TradeSignal,
     _normalize_symbol,
@@ -342,6 +343,7 @@ def _execute_signal_order(
     approved_notional: Decimal,
     ticker: TickerQuote,
     now: datetime,
+    universe_source: Optional[Literal["WHITELIST", "SCANNER"]] = None,
 ) -> Tuple[SignalRow, Optional[ExecutionResult], Optional[str]]:
     reference_price = ticker.ask if signal_row.action == "BUY" else ticker.bid
     sl_price = signal_row.stop_loss_price
@@ -381,6 +383,7 @@ def _execute_signal_order(
         take_profit_price=tp_price,
         signal_id=signal_row.id,
         trigger_source="SIGNAL",
+        universe_source=universe_source,
     )
 
     try:
@@ -486,6 +489,41 @@ def submit_paper_signal(
 
     tickers_map = {resolved_ticker.symbol: resolved_ticker} if resolved_ticker else {}
     portfolio = build_portfolio_state(session, broker, tickers=tickers_map)
+    whitelist_norm = {_normalize_symbol(s) for s in bot_config.pair_whitelist}
+    universe_source: Literal["WHITELIST", "SCANNER"] = (
+        "WHITELIST"
+        if _normalize_symbol(signal.symbol) in whitelist_norm
+        else "SCANNER"
+    )
+
+    if bot_config.pause_new_entries and signal.action == "BUY":
+        logger.info(
+            "BUY signal blocked for %s: skipped: new entries paused",
+            signal.symbol,
+        )
+        pause_reason = "New entries are paused (pause_new_entries=true)."
+        blocked_decision = RiskDecision(
+            approved=False,
+            executable=False,
+            action=signal.action,
+            symbol=signal.symbol,
+            approved_notional_quote=Decimal("0"),
+            daily_drawdown_pct=Decimal("0"),
+            max_daily_drawdown_pct=effective_risk_config.max_daily_drawdown_pct,
+            should_trigger_kill_switch=False,
+            rejection_codes=[RiskViolationCode.KILL_SWITCH_ACTIVE],
+            rejection_reasons=[pause_reason],
+        )
+        signal_row.evaluated_at = eval_now
+        signal_row.decided_at = eval_now
+        signal_row.status = SignalStatus.BLOCKED_BY_RISK.value
+        signal_row.risk_status = "REJECTED"
+        signal_row.risk_rejection_reasons = [c.value for c in blocked_decision.rejection_codes]
+        signal_row.rejection_reason = pause_reason
+        signal_row.risk_evaluation = blocked_decision.model_dump(mode="json")
+        session.flush()
+        return signal_row, blocked_decision, None, None
+
     decision = RiskEngine(effective_risk_config).evaluate(
         signal, portfolio, now=eval_now
     )
@@ -552,6 +590,7 @@ def submit_paper_signal(
         approved_notional=decision.approved_notional_quote,
         ticker=exec_ticker,
         now=eval_now,
+        universe_source=universe_source,
     )
     session.flush()
     return updated_row, decision, execution_result, exec_error
@@ -589,6 +628,10 @@ def approve_signal(
         )
 
     bot_config = ensure_bot_config(session, settings)
+    if bot_config.pause_new_entries and signal_row.action == "BUY":
+        raise SignalStateConflictError(
+            "New entries are paused (pause_new_entries=true). Disable pause before approving BUY signals."
+        )
     risk_config = bot_config_to_risk_config(bot_config)
     allow_dynamic = bot_config.universe_mode == "DYNAMIC_SCANNER"
     effective_risk_config = risk_config
@@ -659,6 +702,12 @@ def approve_signal(
         session.flush()
         return signal_row, None, signal_row.rejection_reason
 
+    approve_whitelist_norm = {_normalize_symbol(s) for s in bot_config.pair_whitelist}
+    approve_universe_source: Literal["WHITELIST", "SCANNER"] = (
+        "WHITELIST"
+        if _normalize_symbol(signal_row.symbol) in approve_whitelist_norm
+        else "SCANNER"
+    )
     updated_row, execution_result, exec_error = _execute_signal_order(
         session=session,
         broker=broker,
@@ -666,6 +715,7 @@ def approve_signal(
         approved_notional=decision.approved_notional_quote,
         ticker=exec_ticker,
         now=eval_now,
+        universe_source=approve_universe_source,
     )
     session.flush()
     return updated_row, execution_result, exec_error
@@ -827,4 +877,232 @@ def build_monthly_pnl_calendar(
         "green_days": green_days,
         "red_days": red_days,
         "days": days_list,
+    }
+
+
+def _q2(value: Decimal) -> Decimal:
+    return value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def _q4(value: Decimal) -> Decimal:
+    return value.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+
+
+def _win_rate(wins: int, total: int) -> Decimal:
+    if total <= 0:
+        return Decimal("0.00")
+    return _q2((Decimal(wins) / Decimal(total)) * Decimal("100"))
+
+
+def build_portfolio_analytics(
+    session: Session,
+    settings: Settings,
+    days: Optional[int] = None,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Aggregate execution quality and performance analytics from CLOSED positions and FILLED orders."""
+    eval_now = _ensure_utc(now or _utcnow())
+    cutoff = (eval_now - timedelta(days=days)) if days is not None else None
+    bot_config = ensure_bot_config(session, settings)
+    whitelist_set = {_normalize_symbol(s) for s in bot_config.pair_whitelist}
+
+    pos_stmt = select(PaperPositionRow).where(PaperPositionRow.status == "CLOSED")
+    if cutoff is not None:
+        pos_stmt = pos_stmt.where(
+            func.coalesce(PaperPositionRow.closed_at, PaperPositionRow.updated_at) >= cutoff
+        )
+    closed_positions = list(
+        session.scalars(
+            pos_stmt.order_by(
+                func.coalesce(PaperPositionRow.closed_at, PaperPositionRow.updated_at).asc()
+            )
+        ).all()
+    )
+
+    order_stmt = select(OrderRow).where(OrderRow.status == "FILLED")
+    if cutoff is not None:
+        order_stmt = order_stmt.where(
+            func.coalesce(OrderRow.filled_at, OrderRow.created_at) >= cutoff
+        )
+    filled_orders = list(session.scalars(order_stmt).all())
+
+    total_fees = _q8(
+        sum((Decimal(order.fee) for order in filled_orders), Decimal("0.00000000"))
+    )
+
+    slippage_samples: List[Decimal] = []
+    for order in filled_orders:
+        if order.average_fill_price is None:
+            continue
+        resp = order.exchange_response if isinstance(order.exchange_response, dict) else {}
+        expected_raw = resp.get("expected_price") or (
+            resp.get("ask") if order.side == "BUY" else resp.get("bid")
+        )
+        if expected_raw is None:
+            continue
+        try:
+            expected = Decimal(str(expected_raw))
+            fill = Decimal(order.average_fill_price)
+        except Exception:
+            continue
+        if (
+            not expected.is_finite()
+            or not fill.is_finite()
+            or expected <= Decimal("0")
+            or fill <= Decimal("0")
+            or fill == expected
+        ):
+            continue
+        if order.side == "BUY":
+            slip_pct = ((fill - expected) / expected) * Decimal("100")
+        else:
+            slip_pct = ((expected - fill) / expected) * Decimal("100")
+        slippage_samples.append(slip_pct)
+
+    if slippage_samples:
+        avg_slip_pct: Optional[Decimal] = _q4(
+            sum(slippage_samples, Decimal("0")) / Decimal(len(slippage_samples))
+        )
+        avg_slip_bps: Optional[Decimal] = _q2(avg_slip_pct * Decimal("100"))
+    else:
+        avg_slip_pct = None
+        avg_slip_bps = None
+
+    total_closed = len(closed_positions)
+    total_wins = 0
+    total_losses = 0
+    total_pnl = Decimal("0.00000000")
+    gross_profit = Decimal("0.00000000")
+    gross_loss = Decimal("0.00000000")
+
+    by_symbol_acc: Dict[str, Dict[str, Any]] = {}
+    by_source_acc: Dict[str, Dict[str, Any]] = {
+        "WHITELIST": {"trade_count": 0, "win_count": 0, "loss_count": 0, "total_pnl": Decimal("0.00000000")},
+        "SCANNER": {"trade_count": 0, "win_count": 0, "loss_count": 0, "total_pnl": Decimal("0.00000000")},
+    }
+    by_reason_acc: Dict[str, Dict[str, Any]] = {}
+
+    for pos in closed_positions:
+        sym = _normalize_symbol(pos.symbol)
+        pnl = _q8(Decimal(pos.realized_pnl_quote or Decimal("0")))
+        total_pnl = _q8(total_pnl + pnl)
+        is_win = pnl > Decimal("0")
+        is_loss = pnl < Decimal("0")
+        if is_win:
+            total_wins += 1
+            gross_profit = _q8(gross_profit + pnl)
+        elif is_loss:
+            total_losses += 1
+            gross_loss = _q8(gross_loss + abs(pnl))
+
+        stored_source = (pos.universe_source or "").strip().upper()
+        if stored_source in ("WHITELIST", "SCANNER"):
+            source = stored_source
+        else:
+            source = "WHITELIST" if sym in whitelist_set else "SCANNER"
+
+        sym_entry = by_symbol_acc.setdefault(
+            sym,
+            {
+                "trade_count": 0,
+                "win_count": 0,
+                "loss_count": 0,
+                "total_pnl": Decimal("0.00000000"),
+                "source": source,
+            },
+        )
+        sym_entry["trade_count"] += 1
+        sym_entry["total_pnl"] = _q8(sym_entry["total_pnl"] + pnl)
+        sym_entry["source"] = source
+        if is_win:
+            sym_entry["win_count"] += 1
+        elif is_loss:
+            sym_entry["loss_count"] += 1
+
+        src_entry = by_source_acc[source]
+        src_entry["trade_count"] += 1
+        src_entry["total_pnl"] = _q8(src_entry["total_pnl"] + pnl)
+        if is_win:
+            src_entry["win_count"] += 1
+        elif is_loss:
+            src_entry["loss_count"] += 1
+
+        reason = (pos.close_reason or "UNKNOWN").strip().upper()
+        reason_entry = by_reason_acc.setdefault(
+            reason,
+            {
+                "trade_count": 0,
+                "win_count": 0,
+                "loss_count": 0,
+                "total_pnl": Decimal("0.00000000"),
+            },
+        )
+        reason_entry["trade_count"] += 1
+        reason_entry["total_pnl"] = _q8(reason_entry["total_pnl"] + pnl)
+        if is_win:
+            reason_entry["win_count"] += 1
+        elif is_loss:
+            reason_entry["loss_count"] += 1
+
+    profit_factor: Optional[Decimal] = (
+        _q2(gross_profit / gross_loss) if gross_loss > Decimal("0") else None
+    )
+
+    by_symbol = [
+        {
+            "symbol": sym,
+            "trade_count": entry["trade_count"],
+            "win_count": entry["win_count"],
+            "loss_count": entry["loss_count"],
+            "win_rate_pct": _win_rate(entry["win_count"], entry["trade_count"]),
+            "total_pnl_quote": entry["total_pnl"],
+            "avg_pnl_quote": _q8(entry["total_pnl"] / Decimal(entry["trade_count"])),
+            "source": entry["source"],
+        }
+        for sym, entry in by_symbol_acc.items()
+    ]
+    by_symbol.sort(key=lambda item: (-item["total_pnl_quote"], item["symbol"]))
+
+    by_source = [
+        {
+            "source": source_key,
+            "trade_count": by_source_acc[source_key]["trade_count"],
+            "win_count": by_source_acc[source_key]["win_count"],
+            "loss_count": by_source_acc[source_key]["loss_count"],
+            "win_rate_pct": _win_rate(
+                by_source_acc[source_key]["win_count"],
+                by_source_acc[source_key]["trade_count"],
+            ),
+            "total_pnl_quote": by_source_acc[source_key]["total_pnl"],
+        }
+        for source_key in ("WHITELIST", "SCANNER")
+    ]
+
+    by_exit_reason = [
+        {
+            "reason": reason_key,
+            "trade_count": entry["trade_count"],
+            "win_count": entry["win_count"],
+            "loss_count": entry["loss_count"],
+            "win_rate_pct": _win_rate(entry["win_count"], entry["trade_count"]),
+            "total_pnl_quote": entry["total_pnl"],
+        }
+        for reason_key, entry in by_reason_acc.items()
+    ]
+    by_exit_reason.sort(key=lambda item: (-item["trade_count"], item["reason"]))
+
+    return {
+        "days": days,
+        "total_closed_trades": total_closed,
+        "win_count": total_wins,
+        "loss_count": total_losses,
+        "total_realized_pnl_quote": total_pnl,
+        "win_rate_pct": _win_rate(total_wins, total_closed),
+        "profit_factor": profit_factor,
+        "total_fees_quote": total_fees,
+        "avg_slippage_pct": avg_slip_pct,
+        "avg_slippage_bps": avg_slip_bps,
+        "by_symbol": by_symbol,
+        "by_source": by_source,
+        "by_exit_reason": by_exit_reason,
     }

@@ -6,7 +6,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import logging
 import threading
-from typing import Collection, Deque, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Collection, Deque, Dict, List, Mapping, Optional, Tuple
 
 from app.market_data import TickerQuote
 from app.models import _normalize_symbol
@@ -65,6 +65,8 @@ class HybridTriggerDetector:
         self._history: Dict[str, Deque[Tuple[datetime, Decimal]]] = {}
         self._last_triggered_at: Dict[str, datetime] = {}
         self._previous_triggered_at: Dict[str, Optional[datetime]] = {}
+        self._last_event: Optional[HybridTriggerEvent] = None
+        self._previous_event: Optional[HybridTriggerEvent] = None
         self._daily_date: Optional[date] = None
         self._daily_count: int = 0
 
@@ -141,6 +143,27 @@ class HybridTriggerDetector:
                     self._last_triggered_at.pop(symbol, None)
                 else:
                     self._last_triggered_at[symbol] = prev
+            if self._last_event is not None and self._last_event.symbol == symbol:
+                self._last_event = self._previous_event
+                self._previous_event = None
+
+    def get_status(self, now: Optional[datetime] = None) -> Dict[str, Any]:
+        """Return current hybrid trigger quota and last authorized event (UTC day rolled)."""
+        eval_now = _ensure_utc(now or datetime.now(timezone.utc))
+        with self._lock:
+            self._roll_daily_counter_locked(eval_now.date())
+            last_event = self._last_event
+            return {
+                "enabled": self._enabled,
+                "triggers_used_today": self._daily_count,
+                "max_triggers_per_day": self._max_triggers_per_day,
+                "price_change_pct_threshold": float(self._threshold_pct),
+                "window_minutes": self._window_minutes,
+                "cooldown_minutes": self._cooldown_minutes,
+                "last_trigger_at": last_event.triggered_at if last_event else None,
+                "last_trigger_symbol": last_event.symbol if last_event else None,
+                "last_trigger_reason": last_event.reason if last_event else None,
+            }
 
     def get_daily_count(self, now: Optional[datetime] = None) -> int:
         eval_now = _ensure_utc(now or datetime.now(timezone.utc))
@@ -159,6 +182,7 @@ class HybridTriggerDetector:
         open_position_symbols: Collection[str] = (),
         last_stop_loss_timestamps: Optional[Mapping[str, datetime]] = None,
         sl_cooldown_hours: int = 0,
+        pause_new_entries: bool = False,
     ) -> List[HybridTriggerEvent]:
         """Update sliding windows and authorize at most one anomaly event if guardrails pass."""
         eval_now = _ensure_utc(now or datetime.now(timezone.utc))
@@ -238,6 +262,14 @@ class HybridTriggerDetector:
             cooldown_delta = timedelta(minutes=self._cooldown_minutes)
             for pct_change, symbol, ref_price, current_price in candidates:
                 has_open_position = _normalize_symbol(symbol) in open_pos_set
+                if pause_new_entries and not has_open_position:
+                    logger.info(
+                        "Hybrid trigger suppressed for %s (%+.2f%% in %sm): skipped: new entries paused",
+                        symbol,
+                        float(pct_change),
+                        self._window_minutes,
+                    )
+                    continue
                 if not has_open_position:
                     sl_remaining = compute_sl_cooldown_remaining(
                         symbol=symbol,
@@ -290,6 +322,8 @@ class HybridTriggerDetector:
                     triggered_at=eval_now,
                     reason=reason,
                 )
+                self._previous_event = self._last_event
+                self._last_event = event
                 deferred = [item[1] for item in candidates if item[1] != symbol]
                 if deferred:
                     logger.info(

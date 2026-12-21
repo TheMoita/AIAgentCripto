@@ -18,6 +18,10 @@ abstract class TradingApiService {
     int? scannerMaxCandidates,
   });
   Future<BotConfig> setKillSwitch({required bool enabled, String? reason});
+  Future<PauseControlResult> setPauseNewEntries({required bool paused});
+  Future<ManualClosePositionResult> closePosition(String positionId);
+  Future<SystemHealthSummary> getSystemHealthSummary();
+  Future<PortfolioAnalyticsData> getPortfolioAnalytics({int? days});
   Future<PortfolioSummary> getPortfolio({bool refreshPrices = false});
   Future<PnlCalendarData> getPnlCalendar({
     required int year,
@@ -33,6 +37,7 @@ abstract class TradingApiService {
   Future<SignalActionResult> rejectSignal(String signalId, {String? reason});
   Future<PaginatedOrders> getOrders({int limit = 20, int offset = 0});
   Future<PaginatedAgentRuns> getAgentRuns({int limit = 20, int offset = 0});
+  Future<AgentStatusData> getAgentStatus();
   Future<MonitorCycleSummary> runMonitor();
   Future<AgentCycleTriggerResult> runAgentCycle({String? symbol});
 }
@@ -97,6 +102,39 @@ class HttpTradingApiService implements TradingApiService {
       body: payload,
     );
     return BotConfig.fromJson(json);
+  }
+
+  @override
+  Future<PauseControlResult> setPauseNewEntries({required bool paused}) async {
+    final json = await _apiClient.postJson(
+      '/api/v1/controls/pause',
+      body: <String, dynamic>{'paused': paused},
+    );
+    return PauseControlResult.fromJson(json);
+  }
+
+  @override
+  Future<ManualClosePositionResult> closePosition(String positionId) async {
+    final json = await _apiClient.postJson(
+      '/api/v1/positions/$positionId/close',
+      body: const <String, dynamic>{},
+    );
+    return ManualClosePositionResult.fromJson(json);
+  }
+
+  @override
+  Future<SystemHealthSummary> getSystemHealthSummary() async {
+    final json = await _apiClient.getJson('/api/v1/system/health-summary');
+    return SystemHealthSummary.fromJson(json);
+  }
+
+  @override
+  Future<PortfolioAnalyticsData> getPortfolioAnalytics({int? days}) async {
+    final json = await _apiClient.getJson(
+      '/api/v1/portfolio/analytics',
+      queryParameters: days != null ? {'days': days.toString()} : null,
+    );
+    return PortfolioAnalyticsData.fromJson(json);
   }
 
   @override
@@ -194,6 +232,12 @@ class HttpTradingApiService implements TradingApiService {
       },
     );
     return PaginatedAgentRuns.fromJson(json);
+  }
+
+  @override
+  Future<AgentStatusData> getAgentStatus() async {
+    final json = await _apiClient.getJson('/api/v1/agent/status');
+    return AgentStatusData.fromJson(json);
   }
 
   @override

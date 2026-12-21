@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 
+import '../core/formatters.dart';
 import '../core/network/api_exceptions.dart';
 import '../models/models.dart';
 import '../services/app_update_service.dart';
@@ -117,6 +118,30 @@ class AppController extends ChangeNotifier {
   int _agentRunsTotal = 0;
   bool get hasMoreAgentRuns => _agentRuns.length < _agentRunsTotal;
 
+  AgentStatusData? _agentStatus;
+  AgentStatusData? get agentStatus => _agentStatus;
+
+  SystemHealthSummary? _systemHealth;
+  SystemHealthSummary? get systemHealth => _systemHealth;
+
+  PortfolioAnalyticsData? _portfolioAnalytics;
+  PortfolioAnalyticsData? get portfolioAnalytics => _portfolioAnalytics;
+
+  int? _analyticsDays = 30;
+  int? get analyticsDays => _analyticsDays;
+
+  bool _isLoadingAnalytics = false;
+  bool get isLoadingAnalytics => _isLoadingAnalytics;
+
+  bool _isTogglingPause = false;
+  bool get isTogglingPause => _isTogglingPause;
+
+  String? _closingPositionId;
+  String? get closingPositionId => _closingPositionId;
+
+  bool get isEntriesPaused =>
+      _systemHealth?.pauseNewEntries ?? _botConfig?.pauseNewEntries ?? false;
+
   bool _isInitializing = true;
   bool get isInitializing => _isInitializing;
 
@@ -218,6 +243,9 @@ class AppController extends ChangeNotifier {
       }
 
       final tzOffset = _clock().timeZoneOffset.inMinutes;
+      final statusFuture = _fetchAgentStatusSafely();
+      final healthSummaryFuture = _fetchSystemHealthSafely();
+      final analyticsFuture = _fetchPortfolioAnalyticsSafely(_analyticsDays);
       final results = await Future.wait<dynamic>([
         _apiService.getConfig(),
         _apiService.getPortfolio(refreshPrices: refreshPrices),
@@ -239,6 +267,9 @@ class AppController extends ChangeNotifier {
           tzOffsetMinutes: tzOffset,
         ),
       ]);
+      final statusResult = await statusFuture;
+      final healthSummaryResult = await healthSummaryFuture;
+      final analyticsResult = await analyticsFuture;
 
       _botConfig = results[0] as BotConfig;
       _portfolio = results[1] as PortfolioSummary;
@@ -251,6 +282,15 @@ class AppController extends ChangeNotifier {
       _agentRuns = runsPage.items;
       _agentRunsTotal = runsPage.total;
       _pnlCalendar = results[6] as PnlCalendarData;
+      if (statusResult != null) {
+        _agentStatus = statusResult;
+      }
+      if (healthSummaryResult != null) {
+        _systemHealth = healthSummaryResult;
+      }
+      if (analyticsResult != null) {
+        _portfolioAnalytics = analyticsResult;
+      }
       _calendarErrorMessage = null;
       _syncCycleRunning(
         healthResult.cycleRunning || (_botConfig?.cycleRunning ?? false),
@@ -262,6 +302,112 @@ class AppController extends ChangeNotifier {
       _errorMessage = exc.message;
     } finally {
       _isRefreshing = false;
+      notifyListeners();
+    }
+  }
+
+  Future<AgentStatusData?> _fetchAgentStatusSafely() async {
+    try {
+      return await _apiService.getAgentStatus();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<SystemHealthSummary?> _fetchSystemHealthSafely() async {
+    try {
+      return await _apiService.getSystemHealthSummary();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<PortfolioAnalyticsData?> _fetchPortfolioAnalyticsSafely(
+    int? days,
+  ) async {
+    try {
+      return await _apiService.getPortfolioAnalytics(days: days);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> loadPortfolioAnalytics({int? days}) async {
+    _analyticsDays = days;
+    _isLoadingAnalytics = true;
+    notifyListeners();
+
+    if (!_connection.hasToken) {
+      _isLoadingAnalytics = false;
+      notifyListeners();
+      return;
+    }
+
+    try {
+      final data = await _fetchPortfolioAnalyticsSafely(days);
+      if (_analyticsDays == days && data != null) {
+        _portfolioAnalytics = data;
+      }
+    } finally {
+      _isLoadingAnalytics = false;
+      notifyListeners();
+    }
+  }
+
+  Future<ActionFeedback> togglePauseNewEntries({required bool paused}) async {
+    if (_isTogglingPause) {
+      return const ActionFeedback(
+        success: false,
+        message: 'Operação de pausa já em curso.',
+      );
+    }
+    _isTogglingPause = true;
+    notifyListeners();
+    try {
+      final res = await _apiService.setPauseNewEntries(paused: paused);
+      if (_systemHealth != null) {
+        _systemHealth = _systemHealth!.copyWith(
+          pauseNewEntries: res.pauseNewEntries,
+        );
+      }
+      await refreshAll();
+      return ActionFeedback(
+        success: true,
+        message: res.pauseNewEntries
+            ? 'Novas entradas pausadas. Monitor SL/TP continua ativo.'
+            : 'Novas entradas retomadas.',
+      );
+    } on ApiException catch (exc) {
+      return ActionFeedback(success: false, message: exc.message);
+    } finally {
+      _isTogglingPause = false;
+      notifyListeners();
+    }
+  }
+
+  Future<ActionFeedback> closePosition(String positionId) async {
+    if (_closingPositionId != null) {
+      return const ActionFeedback(
+        success: false,
+        message: 'Já existe um fecho manual em curso.',
+      );
+    }
+    _closingPositionId = positionId;
+    notifyListeners();
+    try {
+      final result = await _apiService.closePosition(positionId);
+      await refreshAll(refreshPrices: true);
+      final pnlLabel = formatSignedUsdtFixed(result.realizedPnlQuote);
+      final pxLabel = formatDecimal(result.exitPrice);
+      return ActionFeedback(
+        success: true,
+        message: '${result.symbol} fechado a $pxLabel ($pnlLabel).',
+      );
+    } on ApiException catch (exc) {
+      await refreshAll(refreshPrices: true);
+      return ActionFeedback(success: false, message: exc.message);
+    } finally {
+      _closingPositionId = null;
       notifyListeners();
     }
   }

@@ -1,7 +1,7 @@
 """FastAPI entrypoint for AIAgentCripto backend (Phase 3)."""
 
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, AsyncIterator, Dict, List, Literal, Optional
 
@@ -25,11 +25,18 @@ from app.db.models import (
     SignalRow,
 )
 from app.db.session import create_db_engine, create_session_factory, ensure_bot_config
-from app.execution.base import BalanceSnapshot, ExecutionResult, OpenPositionView, UtcDateTime
+from app.execution.base import (
+    BalanceSnapshot,
+    ExecutionResult,
+    OpenPositionView,
+    PositionAlreadyClosedError,
+    PositionNotFoundError,
+    UtcDateTime,
+)
 from app.execution.paper_broker import PaperBroker
 from app.market_data import MarketDataProvider, TickerQuote
 from app.models import PortfolioState, RiskConfig, RiskDecision, TradeSignal, _normalize_symbol
-from app.risk_engine import RiskEngine
+from app.risk_engine import RiskEngine, compute_sl_cooldown_remaining
 from app.scheduler import AnalysisCycleResult, MonitorCycleResult, TradingScheduler
 from app.services.telegram_notifier import TelegramNotifier, notify_execution_result
 from app.services.trading_service import (
@@ -38,6 +45,8 @@ from app.services.trading_service import (
     approve_signal,
     bot_config_to_risk_config,
     build_monthly_pnl_calendar,
+    build_portfolio_analytics,
+    get_last_stop_loss_timestamps,
     reject_signal,
     submit_paper_signal,
 )
@@ -61,6 +70,7 @@ class ConfigResponse(BaseModel):
     exchange_id: str
     kill_switch: bool
     kill_switch_reason: Optional[str] = None
+    pause_new_entries: bool = False
     cycle_running: bool = False
     risk_config: RiskConfig
 
@@ -314,7 +324,148 @@ class AgentRunView(BaseModel):
     raw_output_text: Optional[str] = None
     error_message: Optional[str] = None
     signal_id: Optional[str] = None
+    trigger_source: str = "scheduled"
+    trigger_reason: Optional[str] = None
+    signal_action: Optional[str] = None
+    signal_status: Optional[str] = None
     created_at: UtcDateTime
+
+
+class HybridTriggerStatusView(BaseModel):
+    """Current in-memory status of the hybrid anomaly trigger detector."""
+
+    enabled: bool
+    triggers_used_today: int
+    max_triggers_per_day: int
+    price_change_pct_threshold: float
+    window_minutes: int
+    cooldown_minutes: int
+    last_trigger_at: Optional[UtcDateTime] = None
+    last_trigger_symbol: Optional[str] = None
+    last_trigger_reason: Optional[str] = None
+
+
+class SlCooldownStatusView(BaseModel):
+    """Active Stop-Loss cooldown entry for a symbol without an open position."""
+
+    symbol: str
+    remaining_seconds: int
+    expires_at: UtcDateTime
+
+
+class AgentStatusResponse(BaseModel):
+    """Snapshot of hybrid trigger quota and active Stop-Loss cooldowns."""
+
+    hybrid_trigger: HybridTriggerStatusView
+    sl_cooldowns: List[SlCooldownStatusView]
+
+
+class PauseControlRequest(BaseModel):
+    """Toggle pause_new_entries (blocks BUY entries while SL/TP monitor stays active)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    paused: bool
+
+
+class PauseControlResponse(BaseModel):
+    """Updated pause state for new entries."""
+
+    pause_new_entries: bool
+    trading_mode: str
+    updated_at: UtcDateTime
+
+
+class ManualClosePositionResponse(BaseModel):
+    """Summary returned after manually closing one OPEN Spot position."""
+
+    position_id: str
+    symbol: str
+    status: str
+    close_reason: str
+    order_id: str
+    quantity: Decimal
+    exit_price: Decimal
+    fee: Decimal
+    realized_pnl_quote: Decimal
+    realized_pnl_pct: Optional[Decimal] = None
+    closed_at: UtcDateTime
+    balance: BalanceSnapshot
+
+
+class RecentFailoverView(BaseModel):
+    """Details of a recent LLM fallback execution in the last 24h."""
+
+    primary_model: str
+    fallback_model: str
+    occurred_at: UtcDateTime
+
+
+class SystemHealthSummaryResponse(BaseModel):
+    """Compact backend health and telemetry strip payload."""
+
+    trading_mode: str
+    pause_new_entries: bool
+    next_cycle_at: Optional[UtcDateTime] = None
+    last_monitor_tick_at: Optional[UtcDateTime] = None
+    last_monitor_age_seconds: Optional[int] = None
+    active_llm_provider: str
+    active_llm_model: str
+    has_recent_failover: bool = False
+    recent_failover: Optional[RecentFailoverView] = None
+
+
+class SymbolAnalyticsView(BaseModel):
+    """Realized performance metrics aggregated by trading pair."""
+
+    symbol: str
+    trade_count: int
+    win_count: int
+    loss_count: int
+    win_rate_pct: Decimal
+    total_pnl_quote: Decimal
+    avg_pnl_quote: Decimal
+    source: Literal["WHITELIST", "SCANNER"]
+
+
+class SourceAnalyticsView(BaseModel):
+    """Realized performance comparison for WHITELIST vs SCANNER positions."""
+
+    source: Literal["WHITELIST", "SCANNER"]
+    trade_count: int
+    win_count: int
+    loss_count: int
+    win_rate_pct: Decimal
+    total_pnl_quote: Decimal
+
+
+class ExitReasonAnalyticsView(BaseModel):
+    """Realized performance breakdown by close_reason."""
+
+    reason: str
+    trade_count: int
+    win_count: int
+    loss_count: int
+    win_rate_pct: Decimal
+    total_pnl_quote: Decimal
+
+
+class PortfolioAnalyticsResponse(BaseModel):
+    """Execution quality and performance analytics payload."""
+
+    days: Optional[int] = None
+    total_closed_trades: int
+    win_count: int
+    loss_count: int
+    total_realized_pnl_quote: Decimal
+    win_rate_pct: Decimal
+    profit_factor: Optional[Decimal] = None
+    total_fees_quote: Decimal
+    avg_slippage_pct: Optional[Decimal] = None
+    avg_slippage_bps: Optional[Decimal] = None
+    by_symbol: List[SymbolAnalyticsView]
+    by_source: List[SourceAnalyticsView]
+    by_exit_reason: List[ExitReasonAnalyticsView]
 
 
 class PaginatedAgentRunsResponse(BaseModel):
@@ -425,7 +576,26 @@ def _to_order_view(row: OrderRow) -> OrderView:
     )
 
 
-def _to_agent_run_view(row: AgentRunRow) -> AgentRunView:
+def _to_agent_run_view(
+    row: AgentRunRow,
+    signal_action: Optional[str] = None,
+    signal_status: Optional[str] = None,
+) -> AgentRunView:
+    ctx = dict(row.input_context_json or {})
+    raw_trigger = ctx.get("trigger")
+    trigger_dict = raw_trigger if isinstance(raw_trigger, dict) else {}
+    raw_source = trigger_dict.get("source")
+    trigger_source = (
+        raw_source.strip()
+        if isinstance(raw_source, str) and raw_source.strip()
+        else "scheduled"
+    )
+    raw_reason = trigger_dict.get("reason")
+    trigger_reason = (
+        raw_reason.strip()
+        if isinstance(raw_reason, str) and raw_reason.strip()
+        else None
+    )
     return AgentRunView(
         id=row.id,
         symbol=row.symbol,
@@ -438,10 +608,14 @@ def _to_agent_run_view(row: AgentRunRow) -> AgentRunView:
         output_tokens=row.output_tokens,
         thoughts_tokens=row.thoughts_tokens,
         total_tokens=row.total_tokens,
-        input_context_json=dict(row.input_context_json or {}),
+        input_context_json=ctx,
         raw_output_text=row.raw_output_text,
         error_message=row.error_message,
         signal_id=row.signal_id,
+        trigger_source=trigger_source,
+        trigger_reason=trigger_reason,
+        signal_action=signal_action,
+        signal_status=signal_status,
         created_at=row.created_at,
     )
 
@@ -544,6 +718,7 @@ def create_app(
     @fastapi_app.get("/health")
     def health() -> Dict[str, Any]:
         live_kill_switch = app_settings.kill_switch
+        live_pause_new_entries = False
         live_execution_mode = app_settings.execution_mode
         live_universe_mode = app_settings.universe_mode
         try:
@@ -551,6 +726,7 @@ def create_app(
                 bot_config = ensure_bot_config(session, app_settings)
                 session.commit()
                 live_kill_switch = bool(bot_config.kill_switch)
+                live_pause_new_entries = bool(bot_config.pause_new_entries)
                 live_execution_mode = bot_config.execution_mode
                 live_universe_mode = bot_config.universe_mode
         except Exception:
@@ -563,6 +739,7 @@ def create_app(
             "execution_mode": live_execution_mode,
             "universe_mode": live_universe_mode,
             "kill_switch": live_kill_switch,
+            "pause_new_entries": live_pause_new_entries,
             "scheduler_enabled": app_settings.scheduler_enabled,
             "cycle_running": scheduler.is_analysis_running,
             "llm_provider": resolved_llm.provider_name,
@@ -576,6 +753,7 @@ def create_app(
             exchange_id=bot_config.exchange_id,
             kill_switch=bool(bot_config.kill_switch),
             kill_switch_reason=bot_config.kill_switch_reason,
+            pause_new_entries=bool(bot_config.pause_new_entries),
             cycle_running=scheduler.is_analysis_running,
             risk_config=bot_config_to_risk_config(bot_config),
         )
@@ -1012,12 +1190,300 @@ def create_app(
                     .limit(limit)
                 ).all()
             )
+            signal_ids = [row.signal_id for row in rows if row.signal_id]
+            signal_meta: Dict[str, Any] = {}
+            if signal_ids:
+                meta_rows = session.execute(
+                    select(SignalRow.id, SignalRow.action, SignalRow.status).where(
+                        SignalRow.id.in_(signal_ids)
+                    )
+                ).all()
+                signal_meta = {
+                    sig_id: (action, sig_status)
+                    for sig_id, action, sig_status in meta_rows
+                }
             return PaginatedAgentRunsResponse(
-                items=[_to_agent_run_view(row) for row in rows],
+                items=[
+                    _to_agent_run_view(
+                        row,
+                        signal_action=signal_meta[row.signal_id][0]
+                        if row.signal_id in signal_meta
+                        else None,
+                        signal_status=signal_meta[row.signal_id][1]
+                        if row.signal_id in signal_meta
+                        else None,
+                    )
+                    for row in rows
+                ],
                 total=total,
                 limit=limit,
                 offset=offset,
             )
+
+    @fastapi_app.get(
+        "/api/v1/agent/status",
+        response_model=AgentStatusResponse,
+        dependencies=[Depends(require_api_auth)],
+    )
+    def get_agent_status() -> AgentStatusResponse:
+        eval_now = datetime.now(timezone.utc)
+        hybrid_data = scheduler.hybrid_trigger.get_status(now=eval_now)
+        sl_cooldowns: List[SlCooldownStatusView] = []
+        with session_factory() as session:
+            bot_config = ensure_bot_config(session, app_settings)
+            open_symbols = {
+                _normalize_symbol(sym)
+                for sym in session.scalars(
+                    select(PaperPositionRow.symbol).where(
+                        PaperPositionRow.status == "OPEN"
+                    )
+                ).all()
+            }
+            last_sl_map = get_last_stop_loss_timestamps(session)
+            for sym in last_sl_map.keys():
+                if _normalize_symbol(sym) in open_symbols:
+                    continue
+                remaining = compute_sl_cooldown_remaining(
+                    symbol=sym,
+                    last_stop_loss_timestamps=last_sl_map,
+                    sl_cooldown_hours=bot_config.sl_cooldown_hours,
+                    now=eval_now,
+                )
+                if remaining is not None:
+                    rem_seconds = int(remaining.total_seconds())
+                    if rem_seconds > 0:
+                        sl_cooldowns.append(
+                            SlCooldownStatusView(
+                                symbol=sym,
+                                remaining_seconds=rem_seconds,
+                                expires_at=eval_now + remaining,
+                            )
+                        )
+        sl_cooldowns.sort(key=lambda item: (item.remaining_seconds, item.symbol))
+        return AgentStatusResponse(
+            hybrid_trigger=HybridTriggerStatusView(**hybrid_data),
+            sl_cooldowns=sl_cooldowns,
+        )
+
+    @fastapi_app.post(
+        "/api/v1/controls/pause",
+        response_model=PauseControlResponse,
+        dependencies=[Depends(require_api_auth)],
+    )
+    def set_pause_new_entries(payload: PauseControlRequest) -> PauseControlResponse:
+        eval_now = datetime.now(timezone.utc)
+        with session_factory() as session:
+            bot_config = ensure_bot_config(session, app_settings)
+            changed = bool(bot_config.pause_new_entries) != bool(payload.paused)
+            bot_config.pause_new_entries = bool(payload.paused)
+            bot_config.updated_by = "api_user"
+            session.commit()
+            session.refresh(bot_config)
+            paused_state = bool(bot_config.pause_new_entries)
+        if changed and notifier.is_configured:
+            notifier.notify_pause_changed(
+                paused=paused_state, trading_mode=app_settings.trading_mode
+            )
+        return PauseControlResponse(
+            pause_new_entries=paused_state,
+            trading_mode=app_settings.trading_mode,
+            updated_at=eval_now,
+        )
+
+    @fastapi_app.post(
+        "/api/v1/positions/{position_id}/close",
+        response_model=ManualClosePositionResponse,
+        dependencies=[Depends(require_api_auth)],
+    )
+    def manual_close_position(position_id: str) -> ManualClosePositionResponse:
+        acquired = scheduler.monitor_lock.acquire(timeout=5.0)
+        if not acquired:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Another execution is currently in progress. Please retry.",
+            )
+        try:
+            eval_now = datetime.now(timezone.utc)
+            with session_factory() as session:
+                pos = session.get(PaperPositionRow, position_id)
+                if pos is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail=f"Position '{position_id}' not found.",
+                    )
+                if pos.status != "OPEN":
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail=f"Position '{position_id}' is already closed.",
+                    )
+
+                symbol = _normalize_symbol(pos.symbol)
+                ticker: Optional[TickerQuote] = None
+                fetched = market_data.get_latest_tickers_for_symbols(
+                    [symbol],
+                    allow_dynamic_symbols=[symbol],
+                    max_age_seconds=0.0,
+                    force_refresh=True,
+                )
+                ticker = fetched.get(symbol)
+                if ticker is None:
+                    latest_snap = session.scalars(
+                        select(PortfolioSnapshotRow)
+                        .order_by(PortfolioSnapshotRow.snapshot_at.desc())
+                        .limit(1)
+                    ).first()
+                    if latest_snap is not None and isinstance(latest_snap.positions, list):
+                        for entry in latest_snap.positions:
+                            if not isinstance(entry, dict):
+                                continue
+                            raw_sym = entry.get("symbol")
+                            raw_px = entry.get("current_price")
+                            if raw_sym and raw_px is not None:
+                                try:
+                                    if _normalize_symbol(str(raw_sym)) == symbol:
+                                        px = Decimal(str(raw_px))
+                                        if px.is_finite() and px > Decimal("0"):
+                                            ticker = TickerQuote(
+                                                symbol=symbol, bid=px, ask=px, last=px
+                                            )
+                                            break
+                                except Exception:
+                                    continue
+                if ticker is None:
+                    fallback_px = Decimal(pos.entry_price)
+                    ticker = TickerQuote(
+                        symbol=symbol,
+                        bid=fallback_px,
+                        ask=fallback_px,
+                        last=fallback_px,
+                    )
+
+                try:
+                    result, balance = broker.close_position_by_id(
+                        position_id=position_id,
+                        ticker=ticker,
+                        trigger_source="MANUAL",
+                        close_reason="MANUAL",
+                        session=session,
+                        now=eval_now,
+                    )
+                except PositionNotFoundError as exc:
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
+                    ) from exc
+                except PositionAlreadyClosedError as exc:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT, detail=str(exc)
+                    ) from exc
+                session.commit()
+
+            if notifier.is_configured:
+                notifier.notify_close(
+                    symbol=result.symbol,
+                    trigger="Fecho Manual",
+                    exit_price=result.fill_price,
+                    pnl_usdt=result.realized_pnl_quote,
+                    pnl_pct=result.realized_pnl_pct,
+                    trading_mode=app_settings.trading_mode,
+                )
+
+            return ManualClosePositionResponse(
+                position_id=position_id,
+                symbol=result.symbol,
+                status="CLOSED",
+                close_reason="MANUAL",
+                order_id=result.order_id,
+                quantity=result.quantity,
+                exit_price=result.fill_price,
+                fee=result.fee,
+                realized_pnl_quote=result.realized_pnl_quote or Decimal("0"),
+                realized_pnl_pct=result.realized_pnl_pct,
+                closed_at=result.filled_at,
+                balance=balance,
+            )
+        finally:
+            scheduler.monitor_lock.release()
+
+    @fastapi_app.get(
+        "/api/v1/system/health-summary",
+        response_model=SystemHealthSummaryResponse,
+        dependencies=[Depends(require_api_auth)],
+    )
+    def get_system_health_summary() -> SystemHealthSummaryResponse:
+        eval_now = datetime.now(timezone.utc)
+        cutoff_24h = eval_now - timedelta(hours=24)
+        with session_factory() as session:
+            bot_config = ensure_bot_config(session, app_settings)
+            paused = bool(bot_config.pause_new_entries)
+
+            recent_success_runs = list(
+                session.scalars(
+                    select(AgentRunRow)
+                    .where(
+                        AgentRunRow.status == "SUCCESS",
+                        AgentRunRow.created_at >= cutoff_24h,
+                    )
+                    .order_by(AgentRunRow.created_at.desc())
+                    .limit(20)
+                ).all()
+            )
+            session.commit()
+
+        active_provider = resolved_llm.provider_name
+        active_model = app_settings.llm_model
+        recent_failover: Optional[RecentFailoverView] = None
+        if recent_success_runs:
+            latest_ok = recent_success_runs[0]
+            active_provider = latest_ok.provider or active_provider
+            active_model = latest_ok.model_name or active_model
+            for run in recent_success_runs:
+                if run.model_name and run.model_name != app_settings.llm_model:
+                    recent_failover = RecentFailoverView(
+                        primary_model=app_settings.llm_model,
+                        fallback_model=run.model_name,
+                        occurred_at=run.created_at,
+                    )
+                    break
+
+        last_tick = scheduler.last_monitor_tick_at
+        last_age_seconds: Optional[int] = None
+        if last_tick is not None:
+            last_age_seconds = max(0, int((eval_now - last_tick).total_seconds()))
+
+        next_cycle = (
+            scheduler.next_regular_cycle_at
+            if scheduler.is_running and not paused
+            else None
+        )
+
+        return SystemHealthSummaryResponse(
+            trading_mode=app_settings.trading_mode,
+            pause_new_entries=paused,
+            next_cycle_at=next_cycle,
+            last_monitor_tick_at=last_tick,
+            last_monitor_age_seconds=last_age_seconds,
+            active_llm_provider=active_provider,
+            active_llm_model=active_model,
+            has_recent_failover=recent_failover is not None,
+            recent_failover=recent_failover,
+        )
+
+    @fastapi_app.get(
+        "/api/v1/portfolio/analytics",
+        response_model=PortfolioAnalyticsResponse,
+        dependencies=[Depends(require_api_auth)],
+    )
+    def get_portfolio_analytics(
+        days: Optional[int] = Query(default=None, ge=1, le=3650),
+    ) -> PortfolioAnalyticsResponse:
+        with session_factory() as session:
+            payload = build_portfolio_analytics(
+                session=session,
+                settings=app_settings,
+                days=days,
+            )
+            session.commit()
+            return PortfolioAnalyticsResponse(**payload)
 
     @fastapi_app.post(
         "/api/v1/monitor/run",

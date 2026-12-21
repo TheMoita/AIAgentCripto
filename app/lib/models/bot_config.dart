@@ -81,6 +81,7 @@ class BotConfig {
     required this.exchangeId,
     required this.killSwitch,
     this.killSwitchReason,
+    this.pauseNewEntries = false,
     this.cycleRunning = false,
     required this.riskConfig,
   });
@@ -90,6 +91,7 @@ class BotConfig {
   final String exchangeId;
   final bool killSwitch;
   final String? killSwitchReason;
+  final bool pauseNewEntries;
   final bool cycleRunning;
   final RiskConfigData riskConfig;
 
@@ -100,6 +102,7 @@ class BotConfig {
       exchangeId: (json['exchange_id'] ?? 'binance').toString(),
       killSwitch: json['kill_switch'] == true,
       killSwitchReason: json['kill_switch_reason']?.toString(),
+      pauseNewEntries: json['pause_new_entries'] == true,
       cycleRunning: json['cycle_running'] == true,
       riskConfig: RiskConfigData.fromJson(
         (json['risk_config'] as Map<String, dynamic>?) ?? const {},

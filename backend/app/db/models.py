@@ -173,6 +173,9 @@ class BotConfigRow(Base):
         Numeric(20, 8), nullable=False, default=Decimal("50000000.00000000")
     )
     kill_switch: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    pause_new_entries: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
     kill_switch_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     kill_switch_triggered_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True), nullable=True
@@ -598,6 +601,7 @@ class PaperPositionRow(Base):
         String(36), ForeignKey("orders.id", ondelete="RESTRICT"), nullable=True
     )
     close_reason: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    universe_source: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
     exit_price: Mapped[Optional[Decimal]] = mapped_column(
         Numeric(20, 8), nullable=True
     )
